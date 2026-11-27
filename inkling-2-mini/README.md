@@ -15,6 +15,11 @@ builds don't change.
 Correctness against the stock path: greedy top-1 matched on 63 of 63 forced tokens, with logit error at the stock
 path's own noise. Multi-chat KL against single-chat is at most 5.8e-4.
 
+## VRAM
+The model's weights alone are about 17.6 GB, so the full model in VRAM needs a 32 GB card (MI50 32 GB / MI60). On a
+16 GB card, the kernels still run (same gfx906 chip), but the engine keeps the experts in system RAM, and decode drops
+to about 22 tok/s. A smaller context doesn't help, because the weights don't fit on their own. Not tested on a 16 GB card.
+
 ## Proving the decode speed
 `bench.sh` runs the same binary, model and prompt with every gfx906 kernel switched off and then on, alternating,
 and waits for the card to cool below 60 C before each run. (Upstream doesn't compile for HIP on its own, and the
