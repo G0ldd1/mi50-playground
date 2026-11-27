@@ -15,6 +15,22 @@ builds don't change.
 Correctness against the stock path: greedy top-1 matched on 63 of 63 forced tokens, with logit error at the stock
 path's own noise. Multi-chat KL against single-chat is at most 5.8e-4.
 
+## Proving the decode speed
+`bench.sh` runs the same binary, model and prompt with every gfx906 kernel switched off and then on, alternating,
+and waits for the card to cool below 60 C before each run. (Upstream doesn't compile for HIP on its own, and the
+patch carries those fixes too. So "off" means the stock HIP code path inside the patched build.)
+```bash
+./bench.sh build-906/maya-ik2 models/Inkling-2-Mini-UD-Q4_K_XL.gguf
+```
+In a ROCm container, pass a wrapper script that forwards the `IK2_*` environment variables. Result on one MI50 32 GB
+(`bench-mi50.txt`):
+```
+run 1: kernels off 41.69 tok/s, on 79.17 tok/s
+run 2: kernels off 41.67 tok/s, on 79.29 tok/s
+run 3: kernels off 41.67 tok/s, on 79.19 tok/s
+median: kernels off 41.7 tok/s, on 79.2 tok/s, 1.90x
+```
+
 ## Kernels
 - NVFP4 and Q8_0 experts with int8 dot4 (codes turned into int8 by `v_perm` tables), plus grouped versions for many chats
 - Dense Q8 matrix-vector (the input is quantized once), and batched versions for up to 8 chats

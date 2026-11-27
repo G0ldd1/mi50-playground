@@ -1,0 +1,5 @@
+model Inkling-2-Mini-UD-Q4_K_XL-old.gguf, prompt 59 tokens, 256 generated, 3 runs each
+run 1: kernels off 41.69 tok/s, on 79.17 tok/s
+run 2: kernels off 41.67 tok/s, on 79.29 tok/s
+run 3: kernels off 41.67 tok/s, on 79.19 tok/s
+median: kernels off 41.7 tok/s, on 79.2 tok/s, 1.90x
