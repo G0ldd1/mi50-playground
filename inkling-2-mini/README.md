@@ -15,6 +15,16 @@ builds don't change.
 Correctness against the stock path: greedy top-1 matched on 63 of 63 forced tokens, with logit error at the stock
 path's own noise. Multi-chat KL against single-chat is at most 5.8e-4.
 
+## Test system
+All numbers here are from this machine:
+- **GPU:** one Radeon Instinct MI50 32 GB (gfx906, HBM2), passive, with a blower fan. It needs `pci=realloc` on the
+  kernel command line. Power cap up to 225 W; a script drops it to 100 W at 96 C junction, so the benchmark waits for
+  the card to cool before each run
+- **CPU / RAM:** Threadripper 2950X, 128 GB DDR4-2400 in quad channel
+- **OS:** Ubuntu 26.04 LTS, kernel 7.0, stock amdgpu. No ROCm on the host: built and run in the
+  `mixa3607/rocm-gfx906:7.14-complete` Docker image
+- **Model:** Inkling 2 Mini UD-Q4_K_XL (unsloth, old-layout GGUF), FP8 KV cache
+
 ## VRAM
 The model's weights alone are about 17.6 GB, so the full model in VRAM needs a 32 GB card (MI50 32 GB / MI60). On a
 16 GB card, the kernels still run (same gfx906 chip), but the engine keeps the experts in system RAM, and decode drops
