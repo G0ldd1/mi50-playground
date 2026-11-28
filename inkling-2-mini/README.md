@@ -7,10 +7,13 @@ builds don't change.
 ## Results (one MI50 32 GB, UD-Q4_K_XL)
 | | Stock HIP port | With the patch |
 |---|---|---|
-| Decode, one chat | 39 tok/s | 83 tok/s |
+| Decode, one chat | 41.8 tok/s | 83 tok/s |
 | Decode, 8 chats (`--parallel 8`) | 28 tok/s total | ~200 tok/s total (~25 each) |
 | Prefill, 4K tokens | 486 tok/s | ~800 tok/s |
 | Decode at 16K context | 57 tok/s | 76 tok/s |
+
+These are cool-card numbers (`bench.sh` lets the card cool before each run). On my weakly cooled card, sustained agent
+work runs at about 60 tok/s: see [Sustained use and temperatures](#sustained-use-and-temperatures).
 
 Correctness against the stock path: greedy top-1 matched on 63 of 63 forced tokens, with logit error at the stock
 path's own noise. Multi-chat KL against single-chat is at most 5.8e-4.
@@ -68,8 +71,8 @@ between replies.
   45 s of the GPU at full load. By then the junction reached 85 C, and from then on the watchdog held the card at
   ~100 W and 1.1-1.3 GHz. It also silently overrides any manual power cap.
 - The watchdog was an oversight: it chases a temperature target instead of a sensible fixed cap. More watts doesn't mean
-  more tokens on these cards. A **fixed cap around 150 W** with good airflow is the better way to run them, rather than
-  the 225 W default. Builds cool differently, so test a few caps on yours: watch tok/s and the junction in `amdgpu_top`
+  more tokens on these cards. I'd recommend a **fixed cap around 150 W** with good airflow rather than the 225 W
+  default (140 W is what I measured above; 150 W is a recommendation, not a measurement). Builds cool differently, so test a few caps on yours: watch tok/s and the junction in `amdgpu_top`
   during real use, and pick how much speed to give up for better thermals.
 
 With good airflow the ~80 tok/s numbers hold for long jobs. With cooling like mine, expect ~60 in sustained work until
