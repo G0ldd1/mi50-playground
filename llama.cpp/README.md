@@ -5,6 +5,26 @@ commit `b54752d` (2026-11-15). They replace llama.cpp's stock HIP matrix-vector 
 decode and leave everything else alone, so prefill speed doesn't change. The code only runs on GCN cards (MI50 / MI60 /
 Radeon VII); CUDA and other HIP builds don't change.
 
+## Upstream: current llama.cpp master
+The Q1_0 / Q2_0 kernels are submitted upstream as [ggml-org/llama.cpp#33258](https://github.com/ggml-org/llama.cpp/pull/33258).
+That version is `upstream-pr-q1q2.patch` here: it applies to current master (`ec3dac2`, 2026-11-28), has no env
+switches, and only runs on gfx906. `test-backend-ops` passes (MUL_MAT, MUL_MAT_FUSION, MUL_MAT_ADD, MUL_MAT_ID).
+
+| Model | Quant | Decode, llama.cpp master | With the PR | Prefill (pp512) |
+|---|---|---|---|---|
+| [Bonsai-8B](#bonsai-8b) | Q1_0 (1-bit) | 111.3 tok/s | **167.3 tok/s (1.50x)** | 958 -> 955 (same) |
+| [Ternary-Bonsai-2-9B](#ternary-bonsai-2-9b) | Q2_0 (ternary) | 85.5 tok/s | **104.1 tok/s (1.22x)** | 853 -> 845 (same) |
+
+One MI50 32 GB, `-ngl 99 -fa 1 -r 5`. Master got faster since `b54752d`, and so did the patched build.
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout ec3dac2
+git apply /path/to/upstream-pr-q1q2.patch
+```
+
+## The full patch (`b54752d`)
+`gfx906-kernels.patch` has more kernels (the K-quants, IQ quants, MXFP4 / Q8_0) and env switches for A/B testing. On
+its own base commit:
+
 | Model | Quant | Decode, stock llama.cpp | With the patch |
 |---|---|---|---|
 | [Bonsai-8B](#bonsai-8b) | Q1_0 (1-bit) | 105.7 tok/s | 156.5 tok/s (1.48x) |
