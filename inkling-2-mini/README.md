@@ -17,9 +17,9 @@ path's own noise. Multi-chat KL against single-chat is at most 5.8e-4.
 
 ## Test system
 All numbers here are from this machine:
-- **GPU:** one Radeon Instinct MI50 32 GB (gfx906, HBM2), passive, with a blower fan. It needs `pci=realloc` on the
-  kernel command line. Power cap up to 225 W; a script drops it to 100 W at 96 C junction, so the benchmark waits for
-  the card to cool before each run
+- **GPU:** one Radeon Instinct MI50 32 GB (gfx906, HBM2), passive, with a blower fan that doesn't move enough air
+  (see [Sustained use and temperatures](#sustained-use-and-temperatures)). It needs `pci=realloc` on the kernel
+  command line. A watchdog script floats the power cap between 100 and 190 W to hold the junction at 85 C
 - **CPU / RAM:** Threadripper 2950X, 128 GB DDR4-2400 in quad channel
 - **OS:** Ubuntu 26.04 LTS, kernel 7.0, stock amdgpu. No ROCm on the host: built and run in the
   `mixa3607/rocm-gfx906:7.14-complete` Docker image
@@ -32,7 +32,11 @@ to about 22 tok/s. A smaller context doesn't help, because the weights don't fit
 
 ## Proving the decode speed
 `bench.sh` runs the same binary, model and prompt with every gfx906 kernel switched off and then on, alternating,
-and waits for the card to cool below 60 C before each run. (Upstream doesn't compile for HIP on its own, and the
+and waits for the card to cool below 60 C before each run. Each run is one short reply (a 59-token prompt, 256
+tokens generated). That is on purpose: off and on start from the same state, so one run doesn't inherit the last
+one's heat, and it is close to an agentic workload, where the model rarely writes more than a couple of thousand
+tokens before a tool runs. It measures the kernels on a cool card, not sustained speed on a poorly cooled one (see
+below). (Upstream doesn't compile for HIP on its own, and the
 patch carries those fixes too. So "off" means the stock HIP code path inside the patched build.)
 ```bash
 ./bench.sh build-906/maya-ik2 models/Inkling-2-Mini-UD-Q4_K_XL.gguf
@@ -45,6 +49,31 @@ run 2: kernels off 41.82 tok/s, on 83.04 tok/s
 run 3: kernels off 41.82 tok/s, on 83.10 tok/s
 median: kernels off 41.8 tok/s, on 83.1 tok/s, 1.99x
 ```
+
+## Sustained use and temperatures
+The bench numbers need a card that stays cool. Mine doesn't: the cooling is the weak link in this build, not the
+kernels. To check real use, I ran a ~3-minute coding task through my agent (pi: writing code, running tests, several
+tool calls, one chat) and logged the card every 5 s. Tool calls take only a few seconds, so the card never really rests
+between replies.
+
+| Same task, same card | Decode, sustained | Junction |
+|---|---|---|
+| Watchdog holding 85 C (my setup) | 57-60 tok/s | steady ~85 C |
+| Fixed 140 W cap | 67-71 tok/s | still climbing at the end, 98 C |
+| Cool card (`bench.sh`) | 83 tok/s | below 60 C at the start of each run |
+
+- The card is passive with a blower that doesn't push enough air. Under load it heats up evenly: edge 85 C, junction
+  96 C, memory 90 C. The edge-to-junction gap is normal, so the paste is fine; the fins don't get enough airflow.
+- From a cold start, the agent's first request read a 13.5K-token prompt and then wrote ~2,300 tokens straight, about
+  45 s of the GPU at full load. By then the junction reached 85 C, and from then on the watchdog held the card at
+  ~100 W and 1.1-1.3 GHz. It also silently overrides any manual power cap.
+- The watchdog was an oversight: it chases a temperature target instead of a sensible fixed cap. More watts doesn't mean
+  more tokens on these cards. A **fixed cap around 150 W** with good airflow is the better way to run them, rather than
+  the 225 W default. Builds cool differently, so test a few caps on yours: watch tok/s and the junction in `amdgpu_top`
+  during real use, and pick how much speed to give up for better thermals.
+
+With good airflow the ~80 tok/s numbers hold for long jobs. With cooling like mine, expect ~60 in sustained work until
+the airflow is fixed (a sealed shroud and a stronger blower are next).
 
 ## Kernels
 - NVFP4 and Q8_0 experts with int8 dot4 (codes turned into int8 by `v_perm` tables), plus grouped versions for many chats
@@ -73,6 +102,6 @@ cmake -S . -B build-906 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=
   -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++
 ninja -C build-906 maya-ik2
 ```
-Run with `IK2_KV=fp8 IK2_BATCH_PREFILL=1 IK2_FLASH=1 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0`. The model is the old-layout
+Run with `IK2_KV=fp8 IK2_BATCH_PREFILL=1 IK2_FLASH=1 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0`. `IK2_ATTN_MMA=0` and `IK2_EXPERT_MMA=0` are required: without them most of the gfx906 kernels are skipped and decode is about half speed (41.7 vs 81.8 tok/s), so put them in your server config's `env` too. The MTP / DSpark drafter (`--draft models/mtp.safetensors`; the `dspark-*.gguf` file is for llama.cpp and won't load) is break-even on the MI50, so I leave it off. The model is the old-layout
 GGUF (`unsloth/Inkling-2-Mini-GGUF`, folder `Old_Support/`). On 32 GB, `--max-context` up to 786432 fits with
 `--parallel 8`; above that the experts move to host RAM and speed drops by about 4x.

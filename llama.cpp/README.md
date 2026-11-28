@@ -72,7 +72,7 @@ Or build with your own ROCm the usual way (`-DGGML_HIP=ON -DGPU_TARGETS=gfx906`)
 
 ## Proving the speed
 `bench.sh` runs the same `llama-bench` binary, model and settings with the gfx906 kernels switched off and on,
-alternating, for prefill (pp512) and decode (tg128), and waits for the card to cool below 60 C before each run:
+alternating, for prefill (pp512) and decode (tg128), and waits for the card to cool below 60 C before each run, so off and on start from the same state. These are cool-card numbers; on a poorly cooled card sustained speed is lower (see [Sustained use and temperatures](../inkling-2-mini#sustained-use-and-temperatures)):
 ```bash
 ./bench.sh build-906/bin/llama-bench Bonsai-8B-Q1_0.gguf
 ```
