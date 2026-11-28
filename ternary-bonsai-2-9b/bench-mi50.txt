@@ -1,0 +1,9 @@
+model Ternary-Bonsai-2-9B-Q2_0.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 827.48 tok/s, on 827.51 tok/s
+pp run 2: kernels off 831.14 tok/s, on 832.95 tok/s
+pp run 3: kernels off 828.36 tok/s, on 831.56 tok/s
+median pp: kernels off 828.4 tok/s, on 831.6 tok/s, 1.00x
+tg run 1: kernels off 74.90 tok/s, on 88.26 tok/s
+tg run 2: kernels off 75.69 tok/s, on 88.39 tok/s
+tg run 3: kernels off 74.95 tok/s, on 89.15 tok/s
+median tg: kernels off 75.0 tok/s, on 88.4 tok/s, 1.18x

@@ -1,0 +1,9 @@
+model Bonsai-8B-Q1_0.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 900.63 tok/s, on 900.83 tok/s
+pp run 2: kernels off 901.95 tok/s, on 905.32 tok/s
+pp run 3: kernels off 907.62 tok/s, on 900.03 tok/s
+median pp: kernels off 902.0 tok/s, on 900.8 tok/s, 1.00x
+tg run 1: kernels off 103.17 tok/s, on 156.51 tok/s
+tg run 2: kernels off 103.56 tok/s, on 157.23 tok/s
+tg run 3: kernels off 103.41 tok/s, on 156.53 tok/s
+median tg: kernels off 103.4 tok/s, on 156.5 tok/s, 1.51x

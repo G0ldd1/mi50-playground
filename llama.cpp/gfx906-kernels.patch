@@ -1,0 +1,1413 @@
+diff --git a/build-gfx906.sh b/build-gfx906.sh
+new file mode 100755
+index 0000000..22ea10f
+--- /dev/null
++++ b/build-gfx906.sh
+@@ -0,0 +1,13 @@
++#!/bin/bash
++# Build llama.cpp for gfx906 (MI50 / MI60 / Radeon VII) inside the community ROCm image -> build-906/bin
++R=$(cd "$(dirname "$0")" && pwd)
++IMG=${ROCM_IMAGE:-mixa3607/rocm-gfx906:7.14-complete}
++docker run --rm -v "$R":/src -w /src --user 0 "$IMG" bash -lc "
++  (command -v ninja && command -v cmake) >/dev/null || (apt-get update -qq && apt-get install -y -qq cmake ninja-build git python3 build-essential >/dev/null)
++  git config --global --add safe.directory /src
++  export HF_UI_VERSION=${HF_UI_VERSION:-b12418}   # the clone is shallow, so the build number (and the web UI version) cannot come from git
++  HIPCXX=\$(/opt/rocm/bin/hipconfig -l)/clang HIP_PATH=/opt/rocm cmake -S . -B build-906 -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx906 \
++    -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DGGML_HIP_ROCWMMA_FATTN=OFF >/dev/null &&
++  ninja -C build-906 ${TARGETS:-llama-server llama-bench llama-cli llama-perplexity}
++  rc=\$?; chown -R $(id -u):$(id -g) build-906; exit \$rc
++"
+diff --git a/ggml/src/ggml-cuda/g906-mmvq.cuh b/ggml/src/ggml-cuda/g906-mmvq.cuh
+new file mode 100644
+index 0000000..5948921
+--- /dev/null
++++ b/ggml/src/ggml-cuda/g906-mmvq.cuh
+@@ -0,0 +1,912 @@
++// g906-mmvq.cuh - gfx906 (MI50 / MI60 / Radeon VII) matrix-vector kernels for decode and short verify batches.
++//
++// llama.cpp's generic MMVQ reads the weights in 4-byte pieces spread over a block, which on gfx906 reaches ~470-540
++// GB/s for the K-quants. Here a 64-lane wave takes one row and a lane one 16-byte chunk of quants (32 weights). Every
++// load of an unrolled group (weights once, then each column's q8_1 activations) is issued before any math, and the
++// dots are int8 v_dot4. Weights are read once for all columns (1..8), so a verify window costs little more than one
++// token. Types: Q4_K, Q5_K, IQ4_XS, Q6_K; no ids; optional fused gate + SWIGLU (one column).
++// GGML_G906_MMVQ=0 turns them off (GGML_G906_MMVQ_Q6K=0 only the Q6_K one); GGML_G906_MMVQ_CHECK=1 also runs the stock kernel and prints the max difference.
++#pragma once
++
++#include "common.cuh"
++
++#include <vector>
++
++#if defined(GGML_USE_HIP)
++
++#if defined(__gfx906__) || !defined(__HIP_DEVICE_COMPILE__)
++#define G906_DEVICE 1
++#else
++#define G906_DEVICE 0
++#endif
++
++namespace g906 {
++
++typedef unsigned int u4v __attribute__((ext_vector_type(4)));
++
++static __device__ __forceinline__ int dot4(int a, int b, int c) {
++#if defined(__gfx906__)
++    return __builtin_amdgcn_sdot4(a, b, c, false);
++#else
++    return c + (int) (int8_t) a * (int8_t) b + (int) (int8_t) (a >> 8) * (int8_t) (b >> 8) +
++           (int) (int8_t) (a >> 16) * (int8_t) (b >> 16) + (int) (int8_t) (a >> 24) * (int8_t) (b >> 24);
++#endif
++}
++// a 16-byte load at a 4-byte aligned address (gfx9's unaligned mode)
++static __device__ __forceinline__ u4v ld16(const void * p) { return *(const u4v *) p; }
++// weight loads: streamed once, so nontemporal (slc) keeps them from evicting the activations; G906_NT=0 for plain loads
++#ifndef G906_NT
++#define G906_NT 0   // measured 5-20% slower: partial-line reads lose the L2 copy
++#endif
++template <class T> static __device__ __forceinline__ T ldw(const void * p) {
++#if G906_NT
++    return __builtin_nontemporal_load((const T *) p);
++#else
++    return *(const T *) p;
++#endif
++}
++static __device__ __forceinline__ u4v ldw16(const void * p) { return ldw<u4v>(p); }
++template <> __device__ __forceinline__ uint2 ldw<uint2>(const void * p) {
++    const unsigned long long v = ldw<unsigned long long>(p); uint2 r; r.x = (uint32_t) v; r.y = (uint32_t) (v >> 32); return r;
++}
++static __device__ __forceinline__ float h2f_lo(uint32_t w) {
++    const unsigned short b = (unsigned short) (w & 0xffffu);
++    half h;
++    __builtin_memcpy(&h, &b, 2);
++    return __half2float(h);
++}
++static __device__ __forceinline__ float h2f_hi(uint32_t w) { return h2f_lo(w >> 16); }
++
++// K-quant activations for a chunk: 16 values of q8_1 block 2p (offset l0) and of block 2p+1, and their scales
++struct YK { u4v a, b; float da, db; };
++static __device__ __forceinline__ void load_yk(const block_q8_1 * y, int c, YK & Y) {
++    const int p = c >> 1, l0 = (c & 1) * 16;
++    const block_q8_1 * ya = y + 2 * p;
++    Y.a = ld16(ya->qs + l0);
++    Y.b = ld16(ya[1].qs + l0);
++    Y.da = __low2float(ya->ds);
++    Y.db = __low2float(ya[1].ds);
++}
++// get_scale_min_k4 for sub-blocks 2p and 2p+1 (scale bytes = dwords 1..3 of the header)
++struct SK { float d, dmin; int sa, ma, sb, mb; };
++static __device__ __forceinline__ void prep_k(const u4v h, int c, SK & S) {
++    auto byte = [&](int k) { const uint32_t w = k < 4 ? h[1] : k < 8 ? h[2] : h[3]; return (int) ((w >> (8 * (k & 3))) & 255u); };
++    auto smin = [&](int j, int & s, int & m) {
++        if (j < 4) { s = byte(j) & 63; m = byte(j + 4) & 63; }
++        else { s = (byte(j + 4) & 15) | ((byte(j - 4) >> 6) << 4); m = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4); }
++    };
++    const int p = c >> 1;
++    smin(2 * p, S.sa, S.ma);
++    smin(2 * p + 1, S.sb, S.mb);
++    S.d = h2f_lo(h[0]);
++    S.dmin = h2f_hi(h[0]);
++}
++static __device__ __forceinline__ float fin_k(const SK & S, const YK & Y, int ia, int ib) {
++    int xa = 0, xb = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) { xa = dot4(0x01010101, (int) Y.a[k], xa); xb = dot4(0x01010101, (int) Y.b[k], xb); }
++    return Y.da * (S.d * (float) (S.sa * ia) - S.dmin * (float) (S.ma * xa)) +
++           Y.db * (S.d * (float) (S.sb * ib) - S.dmin * (float) (S.mb * xb));
++}
++
++template <ggml_type type> struct kq;
++
++// Q4_K: 144-byte super-block (dm, scales[12], qs[128]); chunk c (0..7) = qs bytes 16c..16c+15: pair p = c/2, l0 =
++// (c%2)*16; the low nibbles are sub-block 2p's values l0.., the high nibbles sub-block 2p+1's.
++template <> struct kq<GGML_TYPE_Q4_K> {
++    static constexpr int BS = 144;
++    typedef YK Y;
++    typedef SK S;
++    struct W { u4v h, q; };
++    static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) { w.h = ldw16(blk); w.q = ldw16(blk + 16 + 16 * c); }
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_yk(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) { prep_k(w.h, c, s); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int ia = 0, ib = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int q = (int) w.q[k];
++            ia = dot4(q & 0x0F0F0F0F, (int) v.a[k], ia);
++            ib = dot4((q >> 4) & 0x0F0F0F0F, (int) v.b[k], ib);
++        }
++        return fin_k(s, v, ia, ib);
++    }
++};
++
++// Q5_K: 176-byte super-block (dm, scales[12], qh[32], qs[128]); as Q4_K plus a 5th bit from qh[l0 + i] bits 2p / 2p+1.
++template <> struct kq<GGML_TYPE_Q5_K> {
++    static constexpr int BS = 176;
++    typedef YK Y;
++    typedef SK S;
++    struct W { u4v h, qh, q; };
++    static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) {
++        w.h = ldw16(blk); w.qh = ldw16(blk + 16 + (c & 1) * 16); w.q = ldw16(blk + 48 + 16 * c);
++    }
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_yk(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) { prep_k(w.h, c, s); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int c) {
++        const int ja = 2 * (c >> 1), jb = ja + 1;
++        int ia = 0, ib = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int q = (int) w.q[k], h = (int) w.qh[k];
++            ia = dot4((q & 0x0F0F0F0F) | (((h >> ja) & 0x01010101) << 4), (int) v.a[k], ia);
++            ib = dot4(((q >> 4) & 0x0F0F0F0F) | (((h >> jb) & 0x01010101) << 4), (int) v.b[k], ib);
++        }
++        return fin_k(s, v, ia, ib);
++    }
++};
++
++// IQ4_XS: 136-byte super-block (d, scales_h, scales_l[4], qs[128]); chunk c = sub-block c: 16 bytes at 8 + 16c, low
++// nibbles = values 0..15, high = 16..31, through the 16-entry non-linear table.
++template <> struct kq<GGML_TYPE_IQ4_XS> {
++    static constexpr int BS = 136;
++    struct Y { u4v a, b; float d; };
++    struct S { float dl; };
++    struct W { uint2 h; u4v q; };
++    static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) { w.h = ldw<uint2>(blk); w.q = ldw16(blk + 8 + 16 * c); }
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
++        const block_q8_1 * yc = y + c;
++        v.a = ld16(yc->qs); v.b = ld16(yc->qs + 16); v.d = __low2float(yc->ds);
++    }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        const int sh = (int) (w.h.x >> 16);
++        const int sl = (int) ((w.h.y >> (8 * (c >> 1))) & 255u);
++        const int ls = ((sl >> (4 * (c & 1))) & 15) | (((sh >> (2 * c)) & 3) << 4);
++        s.dl = h2f_lo(w.h.x) * (float) (ls - 32);
++    }
++    // the table lookup for the low nibble of each byte (the high nibbles are ignored): two v_perm picks from the two
++    // 8-entry halves, then a third v_perm picks hi or lo per byte by bit 3 (fewer ops than a mask + select)
++    static __device__ __forceinline__ int lut_s(uint32_t q) {
++#if defined(__gfx906__) && !defined(G906_LUT_OLD)
++        const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
++        const uint32_t sel = q & 0x07070707u;
++        const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
++        const uint32_t fs = ((q >> 1) & 0x04040404u) | 0x03020100u;
++        return (int) __builtin_amdgcn_perm(hi, lo, fs);
++#else
++        return lut((int) (q & 0x0F0F0F0Fu));
++#endif
++    }
++    static __device__ __forceinline__ int lut(int idx) {
++        // kvalues_iq4nl {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113} as 4 little-endian dwords
++        const uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
++        const uint32_t sel = (uint32_t) idx & 0x07070707u;
++#if defined(__gfx906__)
++        const uint32_t lo = __builtin_amdgcn_perm(t1, t0, sel), hi = __builtin_amdgcn_perm(t3, t2, sel);
++#else
++        uint32_t lo = 0, hi = 0;
++        for (int b = 0; b < 4; ++b) {
++            const int s = (sel >> (8 * b)) & 7;
++            lo |= ((s < 4 ? t0 >> (8 * s) : t1 >> (8 * (s - 4))) & 255u) << (8 * b);
++            hi |= ((s < 4 ? t2 >> (8 * s) : t3 >> (8 * (s - 4))) & 255u) << (8 * b);
++        }
++#endif
++        const uint32_t m = (((uint32_t) idx >> 3) & 0x01010101u) * 0xFFu;
++        return (int) ((hi & m) | (lo & ~m));
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t q = w.q[k];
++            r = dot4(lut_s(q), (int) v.a[k], r);
++            r = dot4(lut_s(q >> 4), (int) v.b[k], r);
++        }
++        return v.d * s.dl * (float) r;
++    }
++};
++
++// Q6_K: 210-byte super-block (ql[128], qh[64], scales[16] int8, d). Chunk c: n = c/4 (128-weight half), sub = c%4;
++// ql bytes 64n+16sub..+15: low nibbles = weights 128n+16sub+i, high = 128n+64+16sub+i; their 2 high bits come from
++// qh[32n+16(sub&1)+i] at shifts 2(sub>>1) and 2(sub>>1)+4; scales 8n+sub and 8n+4+sub. Values are q-32: the dot
++// uses q in 0..63 and subtracts 32 * the activation sum. The block is only 2-byte aligned (gfx9 unaligned mode).
++template <> struct kq<GGML_TYPE_Q6_K> {
++    static constexpr int BS = 210;
++    struct Y { u4v a, b; float da, db; int sa, sb; };
++    struct S { float fa, fb; int sh; };
++    struct W { u4v sc; uint32_t dd; u4v qh, q; };
++    static __device__ __forceinline__ void load_w(const uint8_t * blk, int c, W & w) {
++        const int n = c >> 2, sub = c & 3;
++        w.sc = ldw16(blk + 192); w.dd = ldw<unsigned short>(blk + 208);
++        w.qh = ldw16(blk + 128 + 32 * n + 16 * (sub & 1)); w.q = ldw16(blk + 64 * n + 16 * sub);
++    }
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
++        const int n = c >> 2, sub = c & 3, off = 16 * (sub & 1);
++        const block_q8_1 * ya = y + 4 * n + (sub >> 1), * yb = ya + 2;
++        v.a = ld16(ya->qs + off); v.b = ld16(yb->qs + off);
++        v.da = __low2float(ya->ds); v.db = __low2float(yb->ds);
++        int sa = 0, sb = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) { sa = dot4(0x01010101, (int) v.a[k], sa); sb = dot4(0x01010101, (int) v.b[k], sb); }
++        v.sa = sa; v.sb = sb;
++    }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        const int n = c >> 2, sub = c & 3;
++        const int ka = 8 * n + sub, kb = ka + 4;
++        const int sa = (int) (int8_t) (w.sc[ka >> 2] >> (8 * (ka & 3))), sb = (int) (int8_t) (w.sc[kb >> 2] >> (8 * (kb & 3)));
++        const float d = h2f_lo(w.dd);
++        s.fa = d * (float) sa; s.fb = d * (float) sb; s.sh = 2 * (sub >> 1);
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int ia = 0, ib = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const int q = (int) w.q[k], h = (int) (w.qh[k] >> s.sh);
++            ia = dot4((q & 0x0F0F0F0F) | ((h & 0x03030303) << 4), (int) v.a[k], ia);
++            ib = dot4(((q >> 4) & 0x0F0F0F0F) | (((h >> 4) & 0x03030303) << 4), (int) v.b[k], ib);
++        }
++        return v.da * s.fa * (float) (ia - 32 * v.sa) + v.db * s.fb * (float) (ib - 32 * v.sb);
++    }
++};
++
++// Q3_K: 110-byte super-block (hmask[32], qs[64], scales[12], d). Weight 128h + 32j + l (h 0..1, j 0..3, l 0..31) =
++// ((qs[32h + l] >> 2j) & 3) + 4 * (bit 4h + j of hmask[l]) - 4, scale 2(4h + j) + (l >= 16) (6 bits: 4 low from scales
++// 0..7, 2 high from 8..11). Chunk c = qs bytes 8c..8c+7 (h = c / 4, l0 = 8 (c % 4)): 8 weights of each of 4 groups j,
++// so its activations are 4 runs of 8 (q8_1 blocks 4h + j at l0) and the -4 comes off as 4 x their sum.
++template <> struct kq<GGML_TYPE_Q3_K> {
++    static constexpr int BS = 110;
++    struct Y { uint2 u[4]; float d[4]; int s[4]; };
++    struct S { float d; int sc[4]; };
++    struct W { uint32_t sc0, sc1, sc2, dd; uint2 q, h; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
++        const int hh = c >> 2, l0 = 8 * (c & 3);
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const block_q8_1 * b = y + 4 * hh + j;
++            v.u[j].x = *(const uint32_t *) (b->qs + l0);
++            v.u[j].y = *(const uint32_t *) (b->qs + l0 + 4);
++            v.d[j] = __low2float(b->ds);
++            v.s[j] = dot4(0x01010101, (int) v.u[j].x, dot4(0x01010101, (int) v.u[j].y, 0));
++        }
++    }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        const int hh = c >> 2, hi = (c & 3) >> 1;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int k = 8 * hh + 2 * j + hi;
++            const uint32_t lw = (k & 4) ? w.sc1 : w.sc0;
++            const int lo4 = (int) ((lw >> (8 * (k & 3) + 4 * (k >> 3))) & 15u);
++            const int hi2 = (int) ((w.sc2 >> (8 * (k & 3) + 2 * (k >> 2))) & 3u);
++            s.sc[j] = (lo4 | (hi2 << 4)) - 32;
++        }
++        s.d = h2f_lo(w.dd);
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int c) {
++        const int hb0 = 4 * (c >> 2);
++        float acc = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int q0 = (int) (((w.q.x >> (2 * j)) & 0x03030303u) | (((w.h.x >> (hb0 + j)) & 0x01010101u) << 2));
++            const int q1 = (int) (((w.q.y >> (2 * j)) & 0x03030303u) | (((w.h.y >> (hb0 + j)) & 0x01010101u) << 2));
++            const int si = dot4(q0, (int) v.u[j].x, dot4(q1, (int) v.u[j].y, 0)) - 4 * v.s[j];
++            acc += v.d[j] * (float) (si * s.sc[j]);
++        }
++        return s.d * acc;
++    }
++};
++
++// IQ3_S: 110-byte super-block (d, qs[64], qh[8], signs[32], scales[4]). Group g of 32 (chunk c = g, one q8_1 block):
++// quad m (0..7) = iq3s_grid[qs[8g + m] | bit m of qh[g] << 8] (4 odd magnitudes), signed by bits 4m..4m+3 of signs
++// dword g, times d (1 + 2 x nibble g of the scales). The grid is copied into LDS once a block (ktab).
++__shared__ uint32_t g906_iq3s_tab[512];
++template <> struct kq<GGML_TYPE_IQ3_S> {
++    static constexpr int BS = 110;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float dl; uint32_t qh; };
++    struct W { uint32_t d, sc, qhw, sg; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        s.dl = h2f_lo(w.d) * (float) (1 + 2 * (int) ((w.sc >> (4 * c)) & 15u));
++        s.qh = (w.qhw >> (8 * (c & 3))) & 255u;
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int m = 0; m < 8; ++m) {
++            const uint32_t qb = ((m < 4 ? w.q.x : w.q.y) >> (8 * (m & 3))) & 255u;
++            const uint32_t g = g906_iq3s_tab[qb | (((s.qh >> m) & 1u) << 8)];
++            const uint32_t msk = ((((w.sg >> (4 * m)) & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
++            const uint32_t gv = (g ^ msk) + (msk & 0x01010101u);   // per-byte negate: magnitudes are odd, never 0, so no carry
++            r = dot4((int) gv, (int) (m < 4 ? v.a[m] : v.b[m - 4]), r);
++        }
++        return v.d * s.dl * (float) r;
++    }
++};
++// a per-type LDS table filled at the start of a block (N entries; 0 = none)
++template <ggml_type type> struct ktab { static constexpr int N = 0; static __device__ __forceinline__ void fill(int, int) {} };
++template <> struct ktab<GGML_TYPE_IQ3_S> {
++    static constexpr int N = 512;
++    static __device__ __forceinline__ void fill(int t, int n) { for (int i = t; i < N; i += n) g906_iq3s_tab[i] = iq3s_grid[i]; }
++};
++
++// Activations for the low-bit types: a whole q8_1 block (32 values), its scale and the exact sum of its quants
++struct YS { u4v a, b; float d; int sy; };
++static __device__ __forceinline__ void load_ys(const block_q8_1 * y, int c, YS & v) {
++    const block_q8_1 * yc = y + c;
++    v.a = ld16(yc->qs); v.b = ld16(yc->qs + 16); v.d = __low2float(yc->ds);
++    int sy = 0;
++#pragma unroll
++    for (int k = 0; k < 4; ++k) { sy = dot4(0x01010101, (int) v.a[k], sy); sy = dot4(0x01010101, (int) v.b[k], sy); }
++    v.sy = sy;
++}
++
++// Q1_0 (Bonsai): 18-byte blocks of 128 (d, 16 bytes of sign bits: bit j of byte i = weight 8i + j, 1 = +d, 0 = -d).
++// 2 blocks make a virtual 256-weight super-block (36 bytes): chunk c = 32 bits at 18 (c / 4) + 2 + 4 (c % 4). The dot is
++// 2 x (sum of the activations where the bit is set) - (sum of all 32), exact in integers; the scale comes from the lane
++// that owns the block's first chunk (shuffle), so a lane loads 4 bytes of quants and nothing else.
++template <> struct kq<GGML_TYPE_Q1_0> {
++    static constexpr int BS = 36;
++    typedef YS Y;
++    struct S { float d; };
++    struct W { uint32_t d, q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_ys(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) { s.d = h2f_lo(w.d); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int m = 0; m < 8; ++m) {
++            const uint32_t bits = ((((w.q >> (4 * m)) & 15u) * 0x00204081u) & 0x01010101u);   // 4 bits -> 4 bytes of 0/1
++            r = dot4((int) bits, (int) (m < 4 ? v.a[m] : v.b[m - 4]), r);
++        }
++        return s.d * v.d * (float) (2 * r - v.sy);
++    }
++};
++
++// Q2_0 (Ternary Bonsai): 18-byte blocks of 64 (d, 16 bytes: crumb k of byte i = weight 4i + k, value crumb - 1).
++// 4 blocks make a virtual super-block (72 bytes): chunk c = 8 bytes at 18 (c / 2) + 2 + 8 (c % 2); dot = sum(q y) - sum(y).
++template <> struct kq<GGML_TYPE_Q2_0> {
++    static constexpr int BS = 72;
++    typedef YS Y;
++    struct S { float d; };
++    struct W { uint32_t d; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { load_ys(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) { s.d = h2f_lo(w.d); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int m = 0; m < 8; ++m) {
++            const uint32_t b = ((m < 4 ? w.q.x : w.q.y) >> (8 * (m & 3))) & 255u;
++            const uint32_t q = (b | (b << 6) | (b << 12) | (b << 18)) & 0x03030303u;   // 4 crumbs -> 4 bytes
++            r = dot4((int) q, (int) (m < 4 ? v.a[m] : v.b[m - 4]), r);
++        }
++        return s.d * v.d * (float) (r - v.sy);
++    }
++};
++
++// IQ4_NL: 18-byte blocks of 32 (d, qs[16]: low nibbles = values 0..15, high = 16..31) through IQ4_XS's table. 8 blocks
++// make a virtual 256-weight super-block (144 bytes): chunk c = block c, its quants at 18c + 2 (2-byte aligned).
++template <> struct kq<GGML_TYPE_IQ4_NL> {
++    static constexpr int BS = 144;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float dl; };
++    struct W { uint32_t d; u4v q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) { s.dl = h2f_lo(w.d); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            const uint32_t q = w.q[k];
++            r = dot4(kq<GGML_TYPE_IQ4_XS>::lut_s(q), (int) v.a[k], r);
++            r = dot4(kq<GGML_TYPE_IQ4_XS>::lut_s(q >> 4), (int) v.b[k], r);
++        }
++        return v.d * s.dl * (float) r;
++    }
++};
++
++// Lanes own fixed K chunks (activations kept in registers across R rows); a super-block's
++// header comes as one dword a lane and is shared inside the 8-lane group by shuffles (a 16-byte header load per lane
++// cost as much L1 throughput as the quants themselves).
++template <ggml_type type> struct kq2;
++template <> struct kq2<GGML_TYPE_Q4_K> {
++    typedef kq<GGML_TYPE_Q4_K> Q;
++    struct Wr { uint32_t hd; u4v q; };   // this lane's header dword (c & 3) + its quants
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.hd = ldw<uint32_t>(blk + 4 * (c & 3)); w.q = ldw16(blk + 16 + 16 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int, Q::W & w) {
++        w.h[0] = __shfl(r.hd, base + 0, 64); w.h[1] = __shfl(r.hd, base + 1, 64);
++        w.h[2] = __shfl(r.hd, base + 2, 64); w.h[3] = __shfl(r.hd, base + 3, 64);
++        w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_Q5_K> {
++    typedef kq<GGML_TYPE_Q5_K> Q;
++    struct Wr { uint32_t hd, qhd; u4v q; };   // header dword (c & 3), qh dword c (of 8)
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.hd = ldw<uint32_t>(blk + 4 * (c & 3)); w.qhd = ldw<uint32_t>(blk + 16 + 4 * c);
++        w.q = ldw16(blk + 48 + 16 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.h[0] = __shfl(r.hd, base + 0, 64); w.h[1] = __shfl(r.hd, base + 1, 64);
++        w.h[2] = __shfl(r.hd, base + 2, 64); w.h[3] = __shfl(r.hd, base + 3, 64);
++        const int o = (c & 1) * 4;   // this chunk's qh half: dwords o..o+3 of the 8
++        w.qh[0] = __shfl(r.qhd, base + o + 0, 64); w.qh[1] = __shfl(r.qhd, base + o + 1, 64);
++        w.qh[2] = __shfl(r.qhd, base + o + 2, 64); w.qh[3] = __shfl(r.qhd, base + o + 3, 64);
++        w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_IQ4_XS> {
++    typedef kq<GGML_TYPE_IQ4_XS> Q;
++    struct Wr { uint32_t hd; u4v q; };
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.hd = ldw<uint32_t>(blk + 4 * (c & 1)); w.q = ldw16(blk + 8 + 16 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int, Q::W & w) {
++        w.h.x = __shfl(r.hd, base + 0, 64); w.h.y = __shfl(r.hd, base + 1, 64); w.q = r.q;
++    }
++};
++
++template <> struct kq2<GGML_TYPE_Q3_K> {
++    typedef kq<GGML_TYPE_Q3_K> Q;
++    struct Wr { uint32_t hd; uint2 q, h; };   // lanes 0..2: scales dword c; lanes 3..7: d
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.hd = c < 3 ? ldw<uint32_t>(blk + 96 + 4 * c) : (uint32_t) ldw<unsigned short>(blk + 108);
++        w.q = ldw<uint2>(blk + 32 + 8 * c); w.h = ldw<uint2>(blk + 8 * (c & 3));
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int, Q::W & w) {
++        w.sc0 = __shfl(r.hd, base + 0, 64); w.sc1 = __shfl(r.hd, base + 1, 64); w.sc2 = __shfl(r.hd, base + 2, 64);
++        w.dd = __shfl(r.hd, base + 3, 64); w.q = r.q; w.h = r.h;
++    }
++};
++template <> struct kq2<GGML_TYPE_IQ3_S> {
++    typedef kq<GGML_TYPE_IQ3_S> Q;
++    struct Wr { uint32_t hd, sg; uint2 q; };   // lanes c % 4 = 0: d, 1: scales, 2-3: qh dwords
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const int k = c & 3;
++        w.hd = k == 0 ? (uint32_t) ldw<unsigned short>(blk) : ldw<uint32_t>(blk + (k == 1 ? 106 : 66 + 4 * (k - 2)));
++        w.q = ldw<uint2>(blk + 2 + 8 * c); w.sg = ldw<uint32_t>(blk + 74 + 4 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.d = __shfl(r.hd, base + 0, 64); w.sc = __shfl(r.hd, base + 1, 64); w.qhw = __shfl(r.hd, base + 2 + (c >> 2), 64);
++        w.sg = r.sg; w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_Q1_0> {
++    typedef kq<GGML_TYPE_Q1_0> Q;
++    struct Wr { uint32_t hd, q; };   // hd: the block's d on its first lane (c % 4 == 0)
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const uint8_t * b = blk + 18 * (c >> 2);
++        w.hd = (c & 3) == 0 ? (uint32_t) ldw<unsigned short>(b) : 0u;
++        w.q = ldw<uint32_t>(b + 2 + 4 * (c & 3));
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.d = __shfl(r.hd, base + (c & 4), 64); w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_Q2_0> {
++    typedef kq<GGML_TYPE_Q2_0> Q;
++    struct Wr { uint32_t hd; uint2 q; };   // hd: the block's d on its first lane (c % 2 == 0)
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const uint8_t * b = blk + 18 * (c >> 1);
++        w.hd = (c & 1) == 0 ? (uint32_t) ldw<unsigned short>(b) : 0u;
++        w.q = ldw<uint2>(b + 2 + 8 * (c & 1));
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.d = __shfl(r.hd, base + (c & 6), 64); w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_IQ4_NL> {
++    typedef kq<GGML_TYPE_IQ4_NL> Q;
++    typedef Q::W Wr;   // (no header to share: a block's d is its own)
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.d = ldw<unsigned short>(blk + 18 * c); w.q = ldw16(blk + 18 * c + 2);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int, int, Q::W & w) { w = r; }
++};
++template <> struct kq2<GGML_TYPE_Q6_K> {
++    typedef kq<GGML_TYPE_Q6_K> Q;
++    struct Wr { uint32_t hd; u4v qh, q; };   // lanes 0..3: scales dword c; lanes 4..7: d
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const int n = c >> 2, sub = c & 3;
++        w.hd = c < 4 ? ldw<uint32_t>(blk + 192 + 4 * c) : (uint32_t) ldw<unsigned short>(blk + 208);
++        w.qh = ldw16(blk + 128 + 32 * n + 16 * (sub & 1)); w.q = ldw16(blk + 64 * n + 16 * sub);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int, Q::W & w) {
++        w.sc[0] = __shfl(r.hd, base + 0, 64); w.sc[1] = __shfl(r.hd, base + 1, 64);
++        w.sc[2] = __shfl(r.hd, base + 2, 64); w.sc[3] = __shfl(r.hd, base + 3, 64);
++        w.dd = __shfl(r.hd, base + 4, 64); w.qh = r.qh; w.q = r.q;
++    }
++};
++
++// A block of TPB (<= 256, a multiple of 8) threads takes R rows; thread t owns chunks t, t + TPB, ... (CPT of them,
++// clamped and masked past the row's end), loads their activations for all NC columns once, then every row's weights
++// for them (all R rows issued before any math), and the block sums each (row, column) partial. The weights are read
++// once for all columns. GATE / BIAS (llama.cpp's fused gate + SWIGLU, the fused residual add) with NC == 1 only.
++// G906_WPE: ask the compiler for at least this many waves a SIMD (caps VGPRs: 4 -> 64, 5 -> 48), 0 = its own choice
++#ifndef G906_WPE
++#define G906_WPE 0   // 4 measured 15-60% slower on long rows: the compiler spills to scratch
++#endif
++#if G906_WPE > 0
++#define G906_WPE_ATTR __attribute__((amdgpu_waves_per_eu(G906_WPE)))
++#else
++#define G906_WPE_ATTR
++#endif
++template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
++__global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
++                                                    float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
++                                                    int stride_col_dst) {
++#if G906_DEVICE
++    using Q = kq<type>;
++    using Q2 = kq2<type>;
++    const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
++    const int TPB = blockDim.x;
++    const int row0 = blockIdx.x * R;
++    if constexpr (ktab<type>::N > 0) ktab<type>::fill(t, TPB);
++    typename Q::Y Y[CPT][NC];
++    int cc[CPT], sbk[CPT];
++    bool live[CPT];
++#pragma unroll
++    for (int k = 0; k < CPT; ++k) {
++        const int i = t + TPB * k;
++        live[k] = i < nch;
++        const int ic = live[k] ? i : nch - 1;
++        cc[k] = ic & 7;
++        sbk[k] = ic >> 3;
++#pragma unroll
++        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
++    }
++    typename Q2::Wr W[R][CPT], WG[GATE ? R : 1][GATE ? CPT : 1];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        const int row = min(row0 + r, nrows - 1);
++        const uint8_t * wx = (const uint8_t *) vx + (size_t) row * stride_row_bytes;
++#pragma unroll
++        for (int k = 0; k < CPT; ++k) Q2::load(wx + (size_t) sbk[k] * Q::BS, cc[k], W[r][k]);
++        if constexpr (GATE) {
++            const uint8_t * wg = (const uint8_t *) vgate + (size_t) row * stride_row_bytes;
++#pragma unroll
++            for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WG[r][k]);
++        }
++    }
++    if constexpr (ktab<type>::N > 0) __syncthreads();
++    float acc[R][NC], accg[GATE ? R : 1];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
++        if constexpr (GATE) accg[r] = 0.0f;
++#pragma unroll
++        for (int k = 0; k < CPT; ++k) {
++            typename Q::W w;
++            typename Q::S sc;
++            Q2::full(W[r][k], base, cc[k], w);
++            Q::prep(w, cc[k], sc);
++#pragma unroll
++            for (int j = 0; j < NC; ++j) {
++                const float v = Q::dot(w, sc, Y[k][j], cc[k]);
++                acc[r][j] += live[k] ? v : 0.0f;
++            }
++            if constexpr (GATE) {
++                Q2::full(WG[r][k], base, cc[k], w);
++                Q::prep(w, cc[k], sc);
++                const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
++                accg[r] += live[k] ? vg : 0.0f;
++            }
++        }
++    }
++#pragma unroll
++    for (int o = 32; o > 0; o >>= 1)
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
++            if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
++        }
++    constexpr int NV = NC + (GATE ? 1 : 0);
++    __shared__ float part[MAXT / 64][R][NV];
++    const int wv = t >> 6, nw = (TPB + 63) >> 6;
++    if (lane == 0)
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int j = 0; j < NC; ++j) part[wv][r][j] = acc[r][j];
++            if constexpr (GATE) part[wv][r][NC] = accg[r];
++        }
++    __syncthreads();
++    if (t < R * NC) {
++        const int r = t / NC, j = t - r * NC;
++        if (row0 + r < nrows) {
++            float a = 0.0f, g = 0.0f;
++            for (int w = 0; w < nw; ++w) {
++                a += part[w][r][j];
++                if constexpr (GATE) g += part[w][r][NC];
++            }
++            if constexpr (BIAS) a += bias[row0 + r];
++            if constexpr (GATE) a *= g / (1.0f + __expf(-g));
++            dst[(size_t) j * stride_col_dst + row0 + r] = a;
++        }
++    }
++#endif
++}
++
++// pipelined: a fixed grid (a few blocks a CU); each block loops over its row groups and issues the next
++// group's weight loads before the math of the current one, so a CU always has loads in flight
++template <ggml_type type, int NC, bool GATE, bool BIAS, int R, int CPT, int MAXT = 256>
++__global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const void * vgate, const float * bias, const block_q8_1 * y,
++                                                     float * dst, int nch, int nrows, int stride_row_bytes, int stride_col_y,
++                                                     int stride_col_dst) {
++#if G906_DEVICE
++    using Q = kq<type>;
++    using Q2 = kq2<type>;
++    using Wr = typename Q2::Wr;
++    constexpr int RG = GATE ? R : 1, CG = GATE ? CPT : 1;
++    const int t = threadIdx.x, lane = t & 63, base = lane & ~7;
++    const int TPB = blockDim.x;
++    typename Q::Y Y[CPT][NC];
++    int cc[CPT], sbk[CPT];
++    bool live[CPT];
++#pragma unroll
++    for (int k = 0; k < CPT; ++k) {
++        const int i = t + TPB * k;
++        live[k] = i < nch;
++        const int ic = live[k] ? i : nch - 1;
++        cc[k] = ic & 7;
++        sbk[k] = ic >> 3;
++#pragma unroll
++        for (int j = 0; j < NC; ++j) Q::load_y(y + (size_t) j * stride_col_y + sbk[k] * 8, cc[k], Y[k][j]);
++    }
++    Wr W[R][CPT], WG[RG][CG];
++    auto loadw = [&](int row0, Wr (&Wd)[R][CPT], Wr (&WGd)[RG][CG]) {
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++            const int row = min(row0 + r, nrows - 1);
++            const uint8_t * wx = (const uint8_t *) vx + (size_t) row * stride_row_bytes;
++#pragma unroll
++            for (int k = 0; k < CPT; ++k) Q2::load(wx + (size_t) sbk[k] * Q::BS, cc[k], Wd[r][k]);
++            if constexpr (GATE) {
++                const uint8_t * wg = (const uint8_t *) vgate + (size_t) row * stride_row_bytes;
++#pragma unroll
++                for (int k = 0; k < CPT; ++k) Q2::load(wg + (size_t) sbk[k] * Q::BS, cc[k], WGd[r][k]);
++            }
++        }
++    };
++    constexpr int NV = NC + (GATE ? 1 : 0);
++    __shared__ float part[2][MAXT / 64][R][NV];
++    const int wv = t >> 6, nw = (TPB + 63) >> 6;
++    const int step = gridDim.x * R;
++    int row0 = blockIdx.x * R;
++    if (row0 >= nrows) return;
++    loadw(row0, W, WG);
++    for (int it = 0; row0 < nrows; row0 += step, ++it) {
++        Wr Wn[R][CPT], WGn[RG][CG];
++        const bool more = row0 + step < nrows;
++        if (more) loadw(row0 + step, Wn, WGn);
++        float acc[R][NC], accg[RG];
++#pragma unroll
++        for (int r = 0; r < R; ++r) {
++#pragma unroll
++            for (int j = 0; j < NC; ++j) acc[r][j] = 0.0f;
++            if constexpr (GATE) accg[r] = 0.0f;
++#pragma unroll
++            for (int k = 0; k < CPT; ++k) {
++                typename Q::W w;
++                typename Q::S sc;
++                Q2::full(W[r][k], base, cc[k], w);
++                Q::prep(w, cc[k], sc);
++#pragma unroll
++                for (int j = 0; j < NC; ++j) {
++                    const float v = Q::dot(w, sc, Y[k][j], cc[k]);
++                    acc[r][j] += live[k] ? v : 0.0f;
++                }
++                if constexpr (GATE) {
++                    Q2::full(WG[r][k], base, cc[k], w);
++                    Q::prep(w, cc[k], sc);
++                    const float vg = Q::dot(w, sc, Y[k][0], cc[k]);
++                    accg[r] += live[k] ? vg : 0.0f;
++                }
++            }
++        }
++#pragma unroll
++        for (int o = 32; o > 0; o >>= 1)
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++#pragma unroll
++                for (int j = 0; j < NC; ++j) acc[r][j] += __shfl_xor(acc[r][j], o, 64);
++                if constexpr (GATE) accg[r] += __shfl_xor(accg[r], o, 64);
++            }
++        const int p = it & 1;
++        if (lane == 0)
++#pragma unroll
++            for (int r = 0; r < R; ++r) {
++#pragma unroll
++                for (int j = 0; j < NC; ++j) part[p][wv][r][j] = acc[r][j];
++                if constexpr (GATE) part[p][wv][r][NC] = accg[r];
++            }
++        __syncthreads();
++        if (t < R * NC) {
++            const int r = t / NC, j = t - r * NC;
++            if (row0 + r < nrows) {
++                float a = 0.0f, g = 0.0f;
++                for (int w2 = 0; w2 < nw; ++w2) {
++                    a += part[p][w2][r][j];
++                    if constexpr (GATE) g += part[p][w2][r][NC];
++                }
++                if constexpr (BIAS) a += bias[row0 + r];
++                if constexpr (GATE) a *= g / (1.0f + __expf(-g));
++                dst[(size_t) j * stride_col_dst + row0 + r] = a;
++            }
++        }
++        if (more) {
++#pragma unroll
++            for (int r = 0; r < R; ++r)
++#pragma unroll
++                for (int k = 0; k < CPT; ++k) W[r][k] = Wn[r][k];
++            if constexpr (GATE) {
++#pragma unroll
++                for (int r = 0; r < R; ++r)
++#pragma unroll
++                    for (int k = 0; k < CPT; ++k) WG[r][k] = WGn[r][k];
++            }
++        }
++    }
++#endif
++}
++
++template <ggml_type type, int NC, bool GATE, bool BIAS, int R>
++static bool launch1(const void * vx, const void * vgate, const float * bias, const void * vy, float * dst, int ncols_x,
++                    int nrows_x, int stride_row_x, int stride_col_y, int stride_col_dst, cudaStream_t stream) {
++    const int nch = ncols_x / 256 * 8;
++    const int cpt = (nch + 255) / 256;
++    if (cpt * NC > 8) return false;   // the activations a thread holds: registers
++    const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
++    const dim3 grid((nrows_x + R - 1) / R), block(tpb);
++    const int srb = stride_row_x * (int) ggml_type_size(type);
++#define G906_L1(C) mmvq1_kernel<type, NC, GATE, BIAS, R, C><<<grid, block, 0, stream>>>(vx, vgate, bias, (const block_q8_1 *) vy, dst, \
++                                                                                     nch, nrows_x, srb, stride_col_y, stride_col_dst)
++    static const bool wide = [] { const char * e = getenv("GGML_G906_MMVQ_WIDE"); return e != nullptr && atoi(e) != 0; }();   // measured ~3% slower: off
++    if (wide && !GATE && NC == 1 && nch > 256 && nch <= 1024) {
++        // long rows (e.g. ffn_down): one chunk a thread and up to 1024 threads, instead of 3 chunks a thread, which
++        // costs 96-128 VGPRs and leaves too few waves a CU to keep the loads in flight
++        const int tw = (nch + 7) / 8 * 8;
++        mmvq1_kernel<type, NC, GATE, BIAS, R, 1, 1024><<<grid, dim3(tw), 0, stream>>>(vx, vgate, bias, (const block_q8_1 *) vy, dst,
++                                                                                nch, nrows_x, srb, stride_col_y, stride_col_dst);
++        return true;
++    }
++    // GGML_G906_MMVQ_PIPE=<blocks a CU>: the pipelined kernel on a fixed grid (0 = off)
++    static const int pipe = [] { const char * e = getenv("GGML_G906_MMVQ_PIPE"); return e != nullptr ? atoi(e) : 0; }();
++    static const int ncu = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
++    if (pipe > 0 && ktab<type>::N == 0) {
++        const dim3 gp(min((int) grid.x, ncu * pipe));
++#define G906_P1(C) mmvq1p_kernel<type, NC, GATE, BIAS, R, C><<<gp, block, 0, stream>>>(vx, vgate, bias, (const block_q8_1 *) vy, dst, \
++                                                                                      nch, nrows_x, srb, stride_col_y, stride_col_dst)
++        switch (cpt) {
++            case 1: G906_P1(1); break;
++            case 2: if constexpr (NC <= 4) { G906_P1(2); } break;
++            case 3: if constexpr (NC <= 2) { G906_P1(3); } break;
++            default: if constexpr (NC <= 2) { G906_P1(4); } break;
++        }
++#undef G906_P1
++        return true;
++    }
++    switch (cpt) {
++        case 1: G906_L1(1); break;
++        case 2: if constexpr (NC <= 4) { G906_L1(2); } break;
++        case 3: if constexpr (NC <= 2) { G906_L1(3); } break;
++        default: if constexpr (NC <= 2) { G906_L1(4); } break;
++    }
++#undef G906_L1
++    return true;
++}
++
++// rows a block for 1 column, by type and shape (kernel-lab mmvq27, MI50): more rows share the activations in registers,
++// but long rows (the down projections, 3 chunks a thread) run out of registers above 3
++static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
++    if (nrows_x < 4096 || ncols_x > 8192 && !bias) return 2;
++    switch (type) {
++        case GGML_TYPE_IQ4_XS: return bias ? 3 : gate ? 4 : nrows_x >= 8192 ? 8 : 4;
++        case GGML_TYPE_Q4_K:   return bias ? 3 : gate ? 2 : 4;
++        case GGML_TYPE_Q5_K:   return bias || gate ? 2 : 3;
++        case GGML_TYPE_Q6_K:   return bias || gate ? 2 : nrows_x >= 65536 ? 8 : 4;
++        default:               return 2;
++    }
++}
++
++// the host side: true when it ran (the caller's stock launch is skipped)
++template <ggml_type type>
++static bool try_mmvq(const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion,
++                     float * dst, int ncols_x, int nrows_x, int ncols_dst, int stride_row_x, int stride_col_y,
++                     int stride_col_dst, int nchannels_dst, int nsamples_dst, cudaStream_t stream) {
++    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_IQ4_XS &&
++                  type != GGML_TYPE_Q6_K && type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_Q3_K && type != GGML_TYPE_IQ3_S &&
++                  type != GGML_TYPE_Q1_0 && type != GGML_TYPE_Q2_0) {
++        return false;
++    } else {
++        static const bool on = [] { const char * e = getenv("GGML_G906_MMVQ"); return e == nullptr || atoi(e) != 0; }();
++        static const int r1 = [] { const char * e = getenv("GGML_G906_MMVQ_R"); return e ? atoi(e) : 0; }();   // rows a block, 1 column (0: pick_r)
++        // GGML_G906_MMVQ_RT=0: 2 rows a block everywhere (the table off)
++        static const bool rt = [] { const char * e = getenv("GGML_G906_MMVQ_RT"); return e == nullptr || atoi(e) != 0; }();
++        static const int max_cols = [] { const char * e = getenv("GGML_G906_MMVQ_COLS"); return e ? atoi(e) : 4; }();
++        static const bool q6 = [] { const char * e = getenv("GGML_G906_MMVQ_Q6K"); return e == nullptr || atoi(e) != 0; }();
++        if (type == GGML_TYPE_Q6_K && !q6) return false;
++        // GGML_G906_MMVQ_NEW=0: the 2026-11-28 types (IQ4_NL, Q3_K, IQ3_S) back on the stock kernel
++        static const bool nw = [] { const char * e = getenv("GGML_G906_MMVQ_NEW"); return e == nullptr || atoi(e) != 0; }();
++        if ((type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q3_K || type == GGML_TYPE_IQ3_S) && !nw) return false;
++        // GGML_G906_MMVQ_LB=0: the low-bit types (Q1_0, Q2_0) back on the stock kernel
++        static const bool lb = [] { const char * e = getenv("GGML_G906_MMVQ_LB"); return e == nullptr || atoi(e) != 0; }();
++        if ((type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0) && !lb) return false;
++        if (!on || ncols_dst < 1 || ncols_dst > max_cols || ids != nullptr || nchannels_dst != 1 || nsamples_dst != 1 ||
++            ncols_x % 256 != 0 || ncols_x > 32768) {
++            return false;
++        }
++        const bool gate = fusion.gate != nullptr, bias = fusion.x_bias != nullptr;
++        if (fusion.gate_bias || fusion.x_scale || fusion.gate_scale || fusion.shared_up ||
++            ((gate || bias) && ncols_dst != 1) || (gate && fusion.glu_op != GGML_GLU_OP_SWIGLU)) {
++            return false;
++        }
++        const int dev = ggml_cuda_get_device();
++        if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[dev].cc)) {
++            return false;
++        }
++        const float * b = (const float *) fusion.x_bias;
++        bool ran = false;
++#define G906_A vx, fusion.gate, b, vy, dst, ncols_x, nrows_x, stride_row_x, stride_col_y, stride_col_dst, stream
++        switch (ncols_dst) {
++            case 1: {
++                const int r = r1 ? r1 : rt ? pick_r(type, gate, bias, ncols_x, nrows_x) : 2;
++                if (r == 8) {
++                    if (gate) ran = bias ? launch1<type, 1, true, true, 8>(G906_A) : launch1<type, 1, true, false, 8>(G906_A);
++                    else      ran = bias ? launch1<type, 1, false, true, 8>(G906_A) : launch1<type, 1, false, false, 8>(G906_A);
++                } else if (r == 3) {
++                    if (gate) ran = bias ? launch1<type, 1, true, true, 3>(G906_A) : launch1<type, 1, true, false, 3>(G906_A);
++                    else      ran = bias ? launch1<type, 1, false, true, 3>(G906_A) : launch1<type, 1, false, false, 3>(G906_A);
++                } else if (r == 4) {
++                    if (gate) ran = bias ? launch1<type, 1, true, true, 4>(G906_A) : launch1<type, 1, true, false, 4>(G906_A);
++                    else      ran = bias ? launch1<type, 1, false, true, 4>(G906_A) : launch1<type, 1, false, false, 4>(G906_A);
++                } else if (r == 1) {
++                    if (gate) ran = bias ? launch1<type, 1, true, true, 1>(G906_A) : launch1<type, 1, true, false, 1>(G906_A);
++                    else      ran = bias ? launch1<type, 1, false, true, 1>(G906_A) : launch1<type, 1, false, false, 1>(G906_A);
++                } else {
++                    if (gate) ran = bias ? launch1<type, 1, true, true, 2>(G906_A) : launch1<type, 1, true, false, 2>(G906_A);
++                    else      ran = bias ? launch1<type, 1, false, true, 2>(G906_A) : launch1<type, 1, false, false, 2>(G906_A);
++                }
++                break;
++            }
++            case 2: ran = launch1<type, 2, false, false, 2>(G906_A); break;
++            case 3: ran = launch1<type, 3, false, false, 2>(G906_A); break;
++            case 4: ran = launch1<type, 4, false, false, 2>(G906_A); break;
++            default: break;   // 5+ columns: the stock kernel is faster (measured pp6 66 vs 45 tok/s)
++        }
++#undef G906_A
++        if (ran) CUDA_CHECK(cudaGetLastError());
++        return ran;
++    }
++}
++
++static float * check_buf(int n) {
++    static float * b = nullptr;
++    static int cap = 0;
++    if (n > cap) { if (b) CUDA_CHECK(cudaFree(b)); CUDA_CHECK(cudaMalloc((void **) &b, (size_t) n * 4)); cap = n; }
++    return b;
++}
++static void check_cmp(const float * ref, const float * got, int nrows, int ncols_dst, int stride_col_dst, int type,
++                      int ncols_x, cudaStream_t s) {
++    static int printed = 0;
++    const int n = (ncols_dst - 1) * stride_col_dst + nrows;
++    std::vector<float> a(n), b(n);
++    CUDA_CHECK(cudaStreamSynchronize(s));
++    CUDA_CHECK(cudaMemcpy(a.data(), ref, (size_t) n * 4, cudaMemcpyDeviceToHost));
++    CUDA_CHECK(cudaMemcpy(b.data(), got, (size_t) n * 4, cudaMemcpyDeviceToHost));
++    double md = 0, mx = 0;
++    for (int j = 0; j < ncols_dst; ++j)
++        for (int i = 0; i < nrows; ++i) {
++            const size_t k = (size_t) j * stride_col_dst + i;
++            md = fmax(md, fabs((double) a[k] - b[k]));
++            mx = fmax(mx, fabs((double) a[k]));
++        }
++    const bool bad = md > 1e-2 * (mx + 1e-6);
++    if (printed < 100 || bad) {
++        ++printed;
++        fprintf(stderr, "g906 mmvq check: type %d rows %d K %d cols %d max|diff| %.4g max|ref| %.4g%s\n", type, nrows, ncols_x,
++                ncols_dst, md, mx, bad ? "  <-- BAD" : "");
++    }
++}
++static bool check_on() {
++    static const bool on = [] { const char * e = getenv("GGML_G906_MMVQ_CHECK"); return e != nullptr && atoi(e) != 0; }();
++    return on;
++}
++
++} // namespace g906
++
++#endif // GGML_USE_HIP
+diff --git a/ggml/src/ggml-cuda/g906-mx32.cuh b/ggml/src/ggml-cuda/g906-mx32.cuh
+new file mode 100644
+index 0000000..62ab67b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/g906-mx32.cuh
+@@ -0,0 +1,396 @@
++#pragma once
++// gfx906 (MI50) decode matvec for the 32-weight block types MXFP4 and Q8_0 (gpt-oss): rows of any multiple of 32
++// (gpt-oss: 2880), MoE expert ids, bias, gate + gate bias and the GLU ops fused like the stock kernel.
++// Work unit = half a block (16 weights): thread t owns units t, t + TPB, ... of a row and keeps their activations in
++// registers across the R rows of its block. A unit's weights are 8 bytes (MXFP4, at an odd address: gfx906 loads
++// unaligned dwords) or 16 bytes (Q8_0, 2-byte aligned). Grid (rows / R, channels), one channel = one expert slot.
++// GGML_G906_MX=0: stock kernel; GGML_G906_MX_R=<1|2|4|8>: rows a block (default by shape).
++#if defined(GGML_USE_HIP)
++#include "g906-mmvq.cuh"
++
++// G906MX_WPE=<n>: amdgpu_waves_per_eu on the kernel (kernel-lab knob; 0 = none)
++#if defined(G906MX_WPE) && G906MX_WPE > 0
++#define G906MX_WPE_ATTR __attribute__((amdgpu_waves_per_eu(G906MX_WPE)))
++#else
++#define G906MX_WPE_ATTR
++#endif
++#ifndef G906_MX_AL
++#define G906_MX_AL 0
++#endif
++namespace g906mx {
++using g906::u4v;
++
++// 4 bytes at any byte offset o of an LDS buffer (dword aligned base): two aligned reads + v_alignbyte
++static __device__ __forceinline__ uint32_t lds_u32(const uint32_t * l, int o) {
++    const int i = o >> 2, sh = o & 3;
++    return __builtin_amdgcn_alignbyte(l[i + 1], l[i], sh);
++}
++// lane i gets lane i ^ 1 (DPP quad_perm [1,0,3,2], no LDS)
++static __device__ __forceinline__ uint32_t swap1(uint32_t v) { return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0xB1, 0xF, 0xF, false); }
++#define G906_DPP_ADD(v, c) v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), c, 0xF, 0xF, false))
++// sum of a wave (64 lanes), wave-uniform: DPP to 16-lane sums, then 4 readlanes
++static __device__ __forceinline__ float wsum(float v) {
++    G906_DPP_ADD(v, 0xB1); G906_DPP_ADD(v, 0x4E); G906_DPP_ADD(v, 0x141); G906_DPP_ADD(v, 0x140);
++    const int i = __float_as_int(v);
++    return __int_as_float(__builtin_amdgcn_readlane(i, 0)) + __int_as_float(__builtin_amdgcn_readlane(i, 16)) +
++           __int_as_float(__builtin_amdgcn_readlane(i, 32)) + __int_as_float(__builtin_amdgcn_readlane(i, 48));
++}
++template <ggml_type type> struct mx;
++template <> struct mx<GGML_TYPE_MXFP4> {
++    static constexpr int BS = 17;
++    struct W { uint32_t e; uint2 q; };
++    static __device__ __forceinline__ void load(const uint8_t * blk, int h, W & w) {
++#if G906_MX_AL
++        // aligned dwords + v_alignbyte (the block is at any byte offset)
++        const uintptr_t a = (uintptr_t) (blk + 1 + 8 * h);
++        const uint32_t * b = (const uint32_t *) (a & ~(uintptr_t) 3);
++        const int sh = (int) (a & 3);
++        const uint32_t d0 = b[0], d1 = b[1], d2 = b[2];
++        w.q.x = __builtin_amdgcn_alignbyte(d1, d0, sh); w.q.y = __builtin_amdgcn_alignbyte(d2, d1, sh);
++        w.e = h == 0 ? (sh == 0 ? (b[-1] >> 24) : (d0 >> (8 * (sh - 1))) & 255u) : blk[0];
++#else
++        // one load a unit: the first half loads 12 bytes (scale + its 8 quant bytes), the second its 8; fix() hands the
++        // scale across the lane pair
++        const uint3 d = *(const uint3 *) (blk + 5 * h);
++        w.e = d.x & 255u;
++        const uint32_t a0 = __builtin_amdgcn_alignbyte(d.y, d.x, 1), a1 = __builtin_amdgcn_alignbyte(d.z, d.y, 1);
++        w.q.x = h ? d.y : a0; w.q.y = h ? d.z : a1;
++#endif
++    }
++    static __device__ __forceinline__ void fix(W & w, int h) {
++        const uint32_t o = swap1(w.e);
++        if (h) w.e = o;
++    }
++    // o = the block's byte offset in LDS
++    static __device__ __forceinline__ void load_lds(const uint32_t * l, int o, int h, W & w) {
++        const int a = o + 1 + 8 * h, i = a >> 2, sh = a & 3;
++        const uint32_t d0 = l[i], d1 = l[i + 1], d2 = l[i + 2];
++        w.q.x = __builtin_amdgcn_alignbyte(d1, d0, sh); w.q.y = __builtin_amdgcn_alignbyte(d2, d1, sh);
++        w.e = (l[o >> 2] >> (8 * (o & 3))) & 255u;
++    }
++    // activations: y.qs[8h..8h+7] (low nibbles) and y.qs[16+8h..] (high nibbles)
++    struct Y { uint2 a, b; float d; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int h, Y & v) {
++        v.a = *(const uint2 *) (y->qs + 8 * h); v.b = *(const uint2 *) (y->qs + 16 + 8 * h); v.d = __low2float(y->ds);
++    }
++    static __device__ __forceinline__ float dot(const W & w, const Y & v) {
++        const int2 l0 = get_int_from_table_16((int) w.q.x, kvalues_mxfp4);
++        const int2 l1 = get_int_from_table_16((int) w.q.y, kvalues_mxfp4);
++        int s = ggml_cuda_dp4a(l0.x, (int) v.a.x, 0);
++        s = ggml_cuda_dp4a(l1.x, (int) v.a.y, s);
++        s = ggml_cuda_dp4a(l0.y, (int) v.b.x, s);
++        s = ggml_cuda_dp4a(l1.y, (int) v.b.y, s);
++        return ggml_cuda_e8m0_to_fp32((uint8_t) w.e) * 0.5f * v.d * (float) s;
++    }
++};
++template <> struct mx<GGML_TYPE_Q8_0> {
++    static constexpr int BS = 34;
++    struct W { uint32_t d; u4v q; };
++    static __device__ __forceinline__ void load(const uint8_t * blk, int h, W & w) {
++        w.d = *(const unsigned short *) blk;
++        const uint32_t * p = (const uint32_t *) (blk + 2 + 16 * h);
++        (void) 0;
++        w.q[0] = p[0]; w.q[1] = p[1]; w.q[2] = p[2]; w.q[3] = p[3];
++    }
++    static __device__ __forceinline__ void fix(W &, int) {}
++    static __device__ __forceinline__ void load_lds(const uint32_t * l, int o, int h, W & w) {
++        const int a = o + 2 + 16 * h, i = a >> 2, sh = a & 3;   // a is even
++        uint32_t d[5];
++#pragma unroll
++        for (int k = 0; k < 5; ++k) d[k] = l[i + k];
++#pragma unroll
++        for (int k = 0; k < 4; ++k) w.q[k] = __builtin_amdgcn_alignbyte(d[k + 1], d[k], sh);
++        w.d = (l[o >> 2] >> (8 * (o & 3))) & 0xFFFFu;   // o is even: the half never straddles a dword
++    }
++    struct Y { u4v a; float d; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int h, Y & v) {
++        v.a = *(const u4v *) (y->qs + 16 * h); v.d = __low2float(y->ds);
++    }
++    static __device__ __forceinline__ float dot(const W & w, const Y & v) {
++        int s = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) s = ggml_cuda_dp4a((int) w.q[k], (int) v.a[k], s);
++        return g906::h2f_lo(w.d) * v.d * (float) s;
++    }
++};
++
++struct P {
++    const void * vx; const void * vgate; const float * bias; const float * gbias; const block_q8_1 * y; const int32_t * ids;
++    float * dst;
++    int nunits, nrows, srb;              // units a row, rows, bytes a row
++    long long scx;                       // bytes between experts / channels of x
++    int scy, scd, nchy;                  // q8_1 blocks between y channels, floats between dst channels, y channels
++    int glu; float glu_limit;
++};
++
++template <ggml_type type, bool GATE, int R, int CPT>
++__global__ void __launch_bounds__(256) G906MX_WPE_ATTR mx32_kernel(const P p) {
++    typedef mx<type> Q;
++    const int t = threadIdx.x, TPB = blockDim.x;
++    const int row0 = blockIdx.x * R;
++    const int cd = blockIdx.y;
++    const int cx = p.ids ? p.ids[cd] : cd;
++    const int cy = p.ids ? cd % p.nchy : cd;
++    const block_q8_1 * y = p.y + (size_t) cy * p.scy;
++    const uint8_t * x = (const uint8_t *) p.vx + (size_t) cx * p.scx + (size_t) row0 * p.srb;
++    const uint8_t * xg = GATE ? (const uint8_t *) p.vgate + (size_t) cx * p.scx + (size_t) row0 * p.srb : nullptr;
++
++    typename Q::Y Y[CPT];
++    bool ok[CPT];
++#pragma unroll
++    for (int k = 0; k < CPT; ++k) {
++        const int u = t + k * TPB;
++        ok[k] = u < p.nunits;
++        const int uc = min(u, p.nunits - 2 + (t & 1));
++        Q::load_y(y + (uc >> 1), uc & 1, Y[k]);
++    }
++    float acc[R], accg[GATE ? R : 1];
++#pragma unroll
++    for (int r = 0; r < R; ++r) { acc[r] = 0.0f; if constexpr (GATE) accg[r] = 0.0f; }
++    // all the weight loads first (R x CPT in flight), then the math
++    typename Q::W Wx[R][CPT], Wg[GATE ? R : 1][CPT];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        const int rc = min(r, p.nrows - 1 - row0);
++#pragma unroll
++        for (int k = 0; k < CPT; ++k) {
++            const int u = min(t + k * TPB, p.nunits - 2 + (t & 1));   // same half, a valid block
++            Q::load(x + (size_t) rc * p.srb + (u >> 1) * Q::BS, u & 1, Wx[r][k]);
++            if constexpr (GATE) Q::load(xg + (size_t) rc * p.srb + (u >> 1) * Q::BS, u & 1, Wg[r][k]);
++        }
++    }
++#if G906_MX_SB
++    __builtin_amdgcn_sched_barrier(0);   // every load issued before any math (measured slower)
++#endif
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int k = 0; k < CPT; ++k) {
++            Q::fix(Wx[r][k], t & 1);
++            if constexpr (GATE) Q::fix(Wg[r][k], t & 1);
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++#pragma unroll
++        for (int k = 0; k < CPT; ++k) {
++            const float m = ok[k] ? 1.0f : 0.0f;
++            acc[r] += m * Q::dot(Wx[r][k], Y[k]);
++            if constexpr (GATE) accg[r] += m * Q::dot(Wg[r][k], Y[k]);
++        }
++    }
++    // reduce: wave, then across the waves (<= 4) in LDS
++    __shared__ float red[4][2 * R];
++    const int wv = t >> 6, ln = t & 63, nw = TPB >> 6;
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        acc[r] = wsum(acc[r]);
++        if constexpr (GATE) accg[r] = wsum(accg[r]);
++        if (ln == 0) { red[wv][r] = acc[r]; if constexpr (GATE) red[wv][R + r] = accg[r]; }
++    }
++    __syncthreads();
++    if (t < R && row0 + t < p.nrows) {
++        float v = 0.0f, g = 0.0f;
++        for (int w = 0; w < nw; ++w) { v += red[w][t]; if constexpr (GATE) g += red[w][R + t]; }
++        const int row = row0 + t;
++        const int cb = p.ids ? cx : cd;
++        if (p.bias) v += p.bias[(size_t) cb * p.scd + row];
++        if constexpr (GATE) {
++            if (p.gbias) g += p.gbias[(size_t) cb * p.scd + row];
++            switch (p.glu) {
++                case GGML_GLU_OP_SWIGLU:       v *= ggml_cuda_op_silu_single(g); break;
++                case GGML_GLU_OP_GEGLU:        v *= ggml_cuda_op_gelu_single(g); break;
++                case GGML_GLU_OP_SWIGLU_OAI:   v = ggml_cuda_op_swiglu_oai_single(g, v); break;
++                case GGML_GLU_OP_SWIGLU_CLAMP: v = ggml_cuda_op_swiglu_clamp_single(g, v, p.glu_limit); break;
++                default:                       v *= g; break;
++            }
++        }
++        p.dst[(size_t) cd * p.scd + row] = v;
++    }
++}
++
++template <ggml_type type, bool GATE, int R, int CPT>
++__global__ void __launch_bounds__(256) mx32l_kernel(const P p) {
++    typedef mx<type> Q;
++    extern __shared__ uint32_t lds[];
++    const int t = threadIdx.x, TPB = blockDim.x;
++    const int row0 = blockIdx.x * R;
++    const int cd = blockIdx.y;
++    const int cx = p.ids ? p.ids[cd] : cd;
++    const int cy = p.ids ? cd % p.nchy : cd;
++    const block_q8_1 * y = p.y + (size_t) cy * p.scy;
++    const int nr = min(R, p.nrows - row0);
++    const int nb = nr * p.srb;                     // bytes of this block's rows
++    const int ldw4 = (R * p.srb + 32 + 15) / 16;   // u4v slots a matrix in LDS
++    const uint8_t * x = (const uint8_t *) p.vx + (size_t) cx * p.scx + (size_t) row0 * p.srb;
++    const int ox = (int) ((uintptr_t) x & 15);
++    const u4v * xa = (const u4v *) (x - ox);
++    const int n16 = (ox + nb + 15) >> 4;
++    u4v * L = (u4v *) lds;
++    // every load issued before the first LDS write (a load-write loop waits on each load)
++    constexpr int NL = 4;
++    u4v tx[NL], tg[GATE ? NL : 1];
++#pragma unroll
++    for (int j = 0; j < NL; ++j) { const int i = t + j * TPB; if (i < n16) tx[j] = xa[i]; }
++    int og = 0, m16 = 0;
++    const u4v * ga = nullptr;
++    if constexpr (GATE) {
++        const uint8_t * g = (const uint8_t *) p.vgate + (size_t) cx * p.scx + (size_t) row0 * p.srb;
++        og = (int) ((uintptr_t) g & 15);
++        ga = (const u4v *) (g - og);
++        m16 = (og + nb + 15) >> 4;
++#pragma unroll
++        for (int j = 0; j < NL; ++j) { const int i = t + j * TPB; if (i < m16) tg[j] = ga[i]; }
++    }
++#pragma unroll
++    for (int j = 0; j < NL; ++j) { const int i = t + j * TPB; if (i < n16) L[i] = tx[j]; }
++    for (int i = t + NL * TPB; i < n16; i += TPB) L[i] = xa[i];
++    if constexpr (GATE) {
++#pragma unroll
++        for (int j = 0; j < NL; ++j) { const int i = t + j * TPB; if (i < m16) L[ldw4 + i] = tg[j]; }
++        for (int i = t + NL * TPB; i < m16; i += TPB) L[ldw4 + i] = ga[i];
++    }
++    typename Q::Y Y[CPT];
++    bool ok[CPT];
++#pragma unroll
++    for (int k = 0; k < CPT; ++k) {
++        const int u = t + k * TPB;
++        ok[k] = u < p.nunits;
++        if (ok[k]) Q::load_y(y + (u >> 1), u & 1, Y[k]);
++    }
++    __syncthreads();
++    float acc[R], accg[GATE ? R : 1];
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        acc[r] = 0.0f; if constexpr (GATE) accg[r] = 0.0f;
++        if (r < nr) {
++#pragma unroll
++            for (int k = 0; k < CPT; ++k) {
++                const int u = t + k * TPB;
++                if (ok[k]) {
++                    typename Q::W w;
++                    Q::load_lds(lds, ox + r * p.srb + (u >> 1) * Q::BS, u & 1, w);
++                    acc[r] += Q::dot(w, Y[k]);
++                    if constexpr (GATE) {
++                        Q::load_lds(lds + 4 * ldw4, og + r * p.srb + (u >> 1) * Q::BS, u & 1, w);
++                        accg[r] += Q::dot(w, Y[k]);
++                    }
++                }
++            }
++        }
++    }
++    __shared__ float red[4][2 * R];
++    const int wv = t >> 6, ln = t & 63, nw = TPB >> 6;
++#pragma unroll
++    for (int r = 0; r < R; ++r) {
++        acc[r] = wsum(acc[r]);
++        if constexpr (GATE) accg[r] = wsum(accg[r]);
++        if (ln == 0) { red[wv][r] = acc[r]; if constexpr (GATE) red[wv][R + r] = accg[r]; }
++    }
++    __syncthreads();
++    if (t < nr) {
++        float v = 0.0f, g = 0.0f;
++        for (int w = 0; w < nw; ++w) { v += red[w][t]; if constexpr (GATE) g += red[w][R + t]; }
++        const int row = row0 + t;
++        const int cb = p.ids ? cx : cd;
++        if (p.bias) v += p.bias[(size_t) cb * p.scd + row];
++        if constexpr (GATE) {
++            if (p.gbias) g += p.gbias[(size_t) cb * p.scd + row];
++            switch (p.glu) {
++                case GGML_GLU_OP_SWIGLU:       v *= ggml_cuda_op_silu_single(g); break;
++                case GGML_GLU_OP_GEGLU:        v *= ggml_cuda_op_gelu_single(g); break;
++                case GGML_GLU_OP_SWIGLU_OAI:   v = ggml_cuda_op_swiglu_oai_single(g, v); break;
++                case GGML_GLU_OP_SWIGLU_CLAMP: v = ggml_cuda_op_swiglu_clamp_single(g, v, p.glu_limit); break;
++                default:                       v *= g; break;
++            }
++        }
++        p.dst[(size_t) cd * p.scd + row] = v;
++    }
++}
++
++static int pick_r(ggml_type type, bool gate, int nrows, int nch) {
++    static const int r_env = [] { const char * e = getenv("GGML_G906_MX_R"); return e ? atoi(e) : 0; }();
++    if (r_env) return r_env;
++    // per shape class (kernel-lab sweep): MoE gate+up, MoE down, other MXFP4, Q8_0 head (>= 64K rows), other Q8_0
++    auto ev = [](const char * n, int d) { const char * e = getenv(n); return e ? atoi(e) : d; };
++    static const int rg = ev("GGML_G906_MX_RG", 4), rd = ev("GGML_G906_MX_RD", 4), rh = ev("GGML_G906_MX_RH", 8),
++                     rq = ev("GGML_G906_MX_RQ", 4);
++    if (type == GGML_TYPE_MXFP4) return gate ? rg : rd;
++    (void) nch;
++    return nrows >= 65536 ? rh : rq;
++}
++
++template <ggml_type type, bool GATE, int R>
++static void launch_r(const P & p, int nch, cudaStream_t st) {
++    // GGML_G906_MX_CPT=<n>: at least n units a thread (fewer, fatter threads)
++    static const int cpt_env = [] { const char * e = getenv("GGML_G906_MX_CPT"); return e ? atoi(e) : 0; }();
++    const int cpt = max(min(cpt_env, 4), (p.nunits + 255) / 256);
++    const int tpb = ((p.nunits + cpt - 1) / cpt + 63) / 64 * 64;
++    const dim3 grid((p.nrows + R - 1) / R, nch), block(tpb);
++    // GGML_G906_MX_LDS=1: stage the rows in LDS first (measured ~30% slower: off)
++    static const bool lds = [] { const char * e = getenv("GGML_G906_MX_LDS"); return e != nullptr && atoi(e) != 0; }();
++    const int shb = (GATE ? 2 : 1) * ((R * p.srb + 32 + 15) / 16) * 16 + 16;
++    if (lds && shb <= 32768) {
++        switch (cpt) {
++            case 1:  mx32l_kernel<type, GATE, R, 1><<<grid, block, shb, st>>>(p); break;
++            case 2:  mx32l_kernel<type, GATE, R, 2><<<grid, block, shb, st>>>(p); break;
++            case 3:  mx32l_kernel<type, GATE, R, 3><<<grid, block, shb, st>>>(p); break;
++            default: mx32l_kernel<type, GATE, R, 4><<<grid, block, shb, st>>>(p); break;
++        }
++        return;
++    }
++    switch (cpt) {
++        case 1:  mx32_kernel<type, GATE, R, 1><<<grid, block, 0, st>>>(p); break;
++        case 2:  mx32_kernel<type, GATE, R, 2><<<grid, block, 0, st>>>(p); break;
++        case 3:  mx32_kernel<type, GATE, R, 3><<<grid, block, 0, st>>>(p); break;
++        default: mx32_kernel<type, GATE, R, 4><<<grid, block, 0, st>>>(p); break;
++    }
++}
++
++// true when it ran (the stock launch is skipped)
++template <ggml_type type>
++static bool try_mx(const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion,
++                   float * dst, int ncols_x, int nrows_x, int ncols_dst, int stride_row_x, int stride_col_dst,
++                   int nchannels_y, int nchannels_dst, int stride_channel_x, int stride_channel_y, int stride_channel_dst,
++                   int nsamples_dst, cudaStream_t stream) {
++    if constexpr (type != GGML_TYPE_MXFP4 && type != GGML_TYPE_Q8_0) {
++        return false;
++    } else {
++        static const bool on = [] { const char * e = getenv("GGML_G906_MX"); return e == nullptr || atoi(e) != 0; }();
++        static const bool q8 = [] { const char * e = getenv("GGML_G906_MX_Q8"); return e == nullptr || atoi(e) != 0; }();
++        if (!on || (type == GGML_TYPE_Q8_0 && !q8) || ncols_dst != 1 || nsamples_dst != 1 || ncols_x % 32 != 0 ||
++            ncols_x > 16384) {
++            return false;
++        }
++        if (ids == nullptr && nchannels_dst != 1) return false;
++        if (fusion.x_scale || fusion.gate_scale || fusion.shared_up) return false;
++        if (fusion.gate_bias && !fusion.gate) return false;
++        const int dev = ggml_cuda_get_device();
++        if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[dev].cc)) return false;
++        P p;
++        p.vx = vx; p.vgate = fusion.gate; p.bias = (const float *) fusion.x_bias; p.gbias = (const float *) fusion.gate_bias;
++        p.y = (const block_q8_1 *) vy; p.ids = ids; p.dst = dst;
++        p.nunits = ncols_x / 16; p.nrows = nrows_x; p.srb = stride_row_x * (int) ggml_type_size(type);
++        p.scx = (long long) stride_channel_x * (long long) ggml_type_size(type);
++        p.scy = stride_channel_y; p.scd = stride_channel_dst; p.nchy = nchannels_y > 0 ? nchannels_y : 1;
++        p.glu = (int) fusion.glu_op; p.glu_limit = fusion.glu_limit;
++        (void) stride_col_dst;
++        const bool gate = fusion.gate != nullptr;
++        const int r = pick_r(type, gate, nrows_x, nchannels_dst);
++#define G906_MXL(R) do { if (gate) launch_r<type, true, R>(p, nchannels_dst, stream); else launch_r<type, false, R>(p, nchannels_dst, stream); } while (0)
++        switch (r) {
++            case 1: G906_MXL(1); break;
++            case 2: G906_MXL(2); break;
++            case 3: G906_MXL(3); break;
++            case 6: G906_MXL(6); break;
++            case 8: G906_MXL(8); break;
++            default: G906_MXL(4); break;
++        }
++#undef G906_MXL
++        CUDA_CHECK(cudaGetLastError());
++        return true;
++    }
++}
++
++} // namespace g906mx
++#endif
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index c6d895d..a930e88 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,7 +1,9 @@
+ #include "mmvq.cuh"
++#include "g906-mmvq.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "g906-mx32.cuh"
+ 
+ #include <cstdint>
+ #include <type_traits>
+@@ -1118,6 +1120,47 @@ static void mul_mat_vec_q_switch_ncols_dst(
+     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
+     GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+ 
++#if defined(GGML_USE_HIP)
++    {   // gfx906 decode kernels (g906-mmvq.cuh); GGML_G906_MMVQ_CHECK=1 compares them with the stock kernel
++        static thread_local bool g906_inner = false;
++        if (!g906_inner) {
++            if (g906::check_on() && ncols_dst == 1 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q8_0)) {
++                const int n = (nchannels_dst - 1) * stride_channel_dst + nrows_x;
++                float * tmp = g906::check_buf(n);
++                if (g906mx::try_mx<type>(vx, vy, ids, fusion, tmp, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
++                        nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst, nsamples_dst, stream)) {
++                    g906_inner = true;
++                    mul_mat_vec_q_switch_ncols_dst<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
++                        stride_col_dst, nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
++                        nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                    g906_inner = false;
++                    g906::check_cmp(dst, tmp, n, 1, n, (int) type, ncols_x, stream);
++                    return;
++                }
++            } else if (!g906::check_on() && g906mx::try_mx<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x,
++                        stride_col_dst, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
++                        nsamples_dst, stream)) {
++                return;
++            }
++            if (g906::check_on()) {
++                float * tmp = g906::check_buf((ncols_dst - 1) * stride_col_dst + nrows_x);
++                if (g906::try_mmvq<type>(vx, vy, ids, fusion, tmp, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
++                                         stride_col_dst, nchannels_dst, nsamples_dst, stream)) {
++                    g906_inner = true;
++                    mul_mat_vec_q_switch_ncols_dst<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
++                        stride_col_dst, nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
++                        nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
++                    g906_inner = false;
++                    g906::check_cmp(dst, tmp, nrows_x, ncols_dst, stride_col_dst, (int) type, ncols_x, stream);
++                    return;
++                }
++            } else if (g906::try_mmvq<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
++                                            stride_col_dst, nchannels_dst, nsamples_dst, stream)) {
++                return;
++            }
++        }
++    }
++#endif
+     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
+     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
+     const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 7f1f1ff..70f9b53 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -13795,6 +13795,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
+     }
+ 
+     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33}) {
++        for (ggml_type t27 : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}) for (auto mk : std::vector<std::pair<int,int>>{{5120, 17408}, {17408, 5120}, {6144, 5120}, {5120, 6144}}) test_cases.emplace_back(new test_mul_mat(t27, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));   // Qwen 27B shapes
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 4096, n, 14336, {1, 1}, {1, 1}));
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 14336, n, 4096, {1, 1}, {1, 1}));
+     }
