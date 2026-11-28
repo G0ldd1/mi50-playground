@@ -82,7 +82,8 @@ alternating, for prefill (pp512) and decode (tg128), and waits for the card to c
 In a ROCm container, pass a wrapper script that forwards the `GGML_G906_*` environment variables.
 
 ## Test system
-- **GPU:** one Radeon Instinct MI50 32 GB (gfx906, HBM2), passive, with a blower fan. Power cap up to 225 W
+- **GPU:** one Radeon Instinct MI50 32 GB (gfx906, HBM2), passive, with a blower fan. Power cap up to 225 W. These are cool-card numbers; with weak cooling, sustained work is slower (see
+  [Sustained use and temperatures](../inkling-2-mini#sustained-use-and-temperatures))
 - **CPU / RAM:** Threadripper 2950X, 128 GB DDR4-2400 in quad channel
 - **OS:** Ubuntu 26.04 LTS, kernel 7.0, stock amdgpu. No ROCm on the host: built and run in the
   `mixa3607/rocm-gfx906:7.14-complete` Docker image

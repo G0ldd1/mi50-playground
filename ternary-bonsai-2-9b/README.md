@@ -66,6 +66,8 @@ prefill, which the patch doesn't touch, moves by the same amount).
 The gain shrinks as the context grows, because attention over the cache (which the patch doesn't change) takes
 a bigger share of each token.
 
+**Temperature:** these are cool-card numbers (`bench.sh` waits for the card to cool below 60 C before each run). On a poorly cooled MI50 like mine, long sustained work runs slower once the card heats up and throttles; see [Sustained use and temperatures](../inkling-2-mini#sustained-use-and-temperatures). Sustained runs weren't measured for this model.
+
 ## Build and run
 The kernels are in the llama.cpp patch: see [../llama.cpp](../llama.cpp) for building, the env switches and
 `bench.sh` (stock vs patched, same binary). Test system: one MI50 32 GB, see [../llama.cpp](../llama.cpp#test-system).
