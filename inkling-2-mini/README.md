@@ -7,7 +7,7 @@ builds don't change.
 ## Results (one MI50 32 GB, UD-Q4_K_XL)
 | | Stock HIP port | With the patch |
 |---|---|---|
-| Decode, one chat | 39 tok/s | 80 tok/s |
+| Decode, one chat | 39 tok/s | 83 tok/s |
 | Decode, 8 chats (`--parallel 8`) | 28 tok/s total | ~200 tok/s total (~25 each) |
 | Prefill, 4K tokens | 486 tok/s | ~800 tok/s |
 | Decode at 16K context | 57 tok/s | 76 tok/s |
@@ -40,10 +40,10 @@ patch carries those fixes too. So "off" means the stock HIP code path inside the
 In a ROCm container, pass a wrapper script that forwards the `IK2_*` environment variables. Result on one MI50 32 GB
 (`bench-mi50.txt`):
 ```
-run 1: kernels off 41.69 tok/s, on 79.17 tok/s
-run 2: kernels off 41.67 tok/s, on 79.29 tok/s
-run 3: kernels off 41.67 tok/s, on 79.19 tok/s
-median: kernels off 41.7 tok/s, on 79.2 tok/s, 1.90x
+run 1: kernels off 41.74 tok/s, on 83.11 tok/s
+run 2: kernels off 41.82 tok/s, on 83.04 tok/s
+run 3: kernels off 41.82 tok/s, on 83.10 tok/s
+median: kernels off 41.8 tok/s, on 83.1 tok/s, 1.99x
 ```
 
 ## Kernels
@@ -52,9 +52,13 @@ median: kernels off 41.7 tok/s, on 79.2 tok/s, 1.90x
 - Router, loop gate, and fused small kernels (fewer launches)
 - Flash-attention prefill re-tiled for 64 KB LDS, and a grouped expert GEMM for prefill
 - Decode attention (paged global KV and sliding rings, FP8 KV)
+- Attention residual over the past block states (decode): one block per job with everything in registers and DPP
+  wave sums. Its knobs (`src/ik2/g906_tuned.h`) were picked by a kernel search against the stock kernel; it is
+  about 1.3x the stock kernel on its own and adds about 4% to decode (79 to 83 tok/s). Its outputs differ from the
+  stock kernel only by float rounding (about 1e-7 relative)
 
 Every kernel has an environment switch that turns it off: `IK2_G906=0` turns off all of them. The others are
-`IK2_G906_DENSE`, `_LG`, `_PF`, `_FA`, `_DA`, `_DE`, `_DES`, `_B`, `_HR`, `_GROUP`, `_BF`, `IK2_SLOTS_G906` and `IK2_FUSE`.
+`IK2_G906_DENSE`, `_LG`, `_PF`, `_FA`, `_DA`, `_DE`, `_DES`, `_B`, `_HR`, `_GROUP`, `_BF`, `_AR`, `IK2_SLOTS_G906` and `IK2_FUSE`.
 
 ## Use
 ```bash
