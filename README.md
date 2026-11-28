@@ -9,12 +9,14 @@ the kernels use int8 `v_dot4` and packed FP16 instead.
 
 <img alt="Decode speed on one MI50 32 GB: Inkling 2 Mini 42 to 83 tok/s (1.98x), Bonsai-8B 111.3 to 167.3 (1.50x), Ternary-Bonsai-2-9B 85.5 to 104.1 (1.22x), Ternary-Bonsai-2.5-27B 27.0 to 33.5 (1.24x)" src="assets/hero.png">
 
-| Folder | Engine | Result on one MI50 32 GB |
+| Model | Engine | Decode on one MI50 32 GB |
 |---|---|---|
-| [inkling-2-mini](inkling-2-mini) | [maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) | decode 42 -> 83 tok/s (bench.sh), ~200 tok/s with 8 chats, prefill ~800 tok/s |
-| [llama.cpp](llama.cpp) | [llama.cpp](https://github.com/ggml-org/llama.cpp) | Bonsai-8B Q1_0 decode 111 -> 167 tok/s, Ternary-Bonsai-2-9B Q2_0 86 -> 104 tok/s (current master; upstream PR [#33258](https://github.com/ggml-org/llama.cpp/pull/33258)); Ternary-Bonsai-2.5-27B Q2_0 27.0 -> 33.5 tok/s |
+| [Inkling 2 Mini](inkling-2-mini) | [maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini) | 42 -> 83 tok/s, ~200 tok/s with 8 chats, prefill ~800 tok/s |
+| [Bonsai-8B](bonsai-8b) | [llama.cpp](llama.cpp) | 111 -> 167 tok/s (upstream PR [#33258](https://github.com/ggml-org/llama.cpp/pull/33258)) |
+| [Ternary-Bonsai-2-9B](ternary-bonsai-2-9b) | [llama.cpp](llama.cpp) | 86 -> 104 tok/s (upstream PR [#33258](https://github.com/ggml-org/llama.cpp/pull/33258)) |
+| [Ternary-Bonsai-2.5-27B](ternary-bonsai-2.5-27b) | [llama.cpp](llama.cpp) | 27.0 -> 33.5 tok/s, 20% faster than the fastest gfx906 fork we know of |
 
-Each folder is a patch against a pinned upstream commit, with its own README (a section per model).
+Each model has its own folder with results, how the kernels work and the bench logs. The engine patches (pinned to an upstream commit) are in [llama.cpp](llama.cpp) and [inkling-2-mini](inkling-2-mini).
 The Q1_0 / Q2_0 kernels are submitted to llama.cpp as [#33258](https://github.com/ggml-org/llama.cpp/pull/33258).
 
 ## Quick start (llama.cpp)
