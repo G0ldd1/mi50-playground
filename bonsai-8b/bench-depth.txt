@@ -1,0 +1,11 @@
+llama-bench -p 0 -n 128 -d 0,4096,16384,32768 -fa 1 -r 2
+### Bonsai-8B-Q1_0.gguf kernels=0
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |           tg128 |        107.93 ± 0.37 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         88.73 ± 0.16 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         63.62 ± 0.92 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         46.83 ± 0.64 |
+### Bonsai-8B-Q1_0.gguf kernels=1
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |           tg128 |        162.31 ± 0.76 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |   tg128 @ d4096 |        126.66 ± 0.46 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         81.68 ± 1.18 |
+| qwen3 8B Q1_0                  |   1.07 GiB |     8.19 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         57.37 ± 0.08 |

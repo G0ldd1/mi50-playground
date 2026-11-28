@@ -37,6 +37,35 @@ How: Q2_0 stores 64 two-bit codes (value = code - 1) and one scale. Each lane re
 codes with shifts and a mask, the dot with the int8 activations runs on `v_dot4`, and the `-1` comes off as the
 activations' exact sum. The activations stay in registers across the rows of a block.
 
+## Several chats at once
+`llama-batched-bench`: each chat has a 128-token prompt and generates 128 tokens. Total decode speed of all chats
+(per chat in brackets), kernels off vs on in the same build (`bench-chats.txt`).
+
+| Chats | Stock | With the patch |
+|---|---|---|
+| 1 | 74.0 | 88.0, 1.19x |
+| 2 | 137 (68.6 each) | 147 (73.5 each), 1.07x |
+| 4 | 194 (48.6 each) | 196 (49.1 each), same |
+| 6 | 233 (38.8 each) | 232 (38.7 each), same |
+| 8 | 250 (31.2 each) | 244 (30.5 each), same |
+
+The gain is in single-chat and two-chat decode. With 4 or more chats at once the step is wide enough that the
+stock kernel is as fast, so the patch adds nothing there (differences within about 5% are the card warming up:
+prefill, which the patch doesn't touch, moves by the same amount).
+
+## Decode at context depth
+`llama-bench -d`: decode speed (tg128) after the context already holds this many tokens (`bench-depth.txt`).
+
+| Context | Stock | With the patch |
+|---|---|---|
+| empty | 75.4 tok/s | 90.1 tok/s (1.19x) |
+| 4K | 68.2 tok/s | 80.7 tok/s (1.18x) |
+| 16K | 58.8 tok/s | 68.7 tok/s (1.17x) |
+| 32K | 53.0 tok/s | 61.6 tok/s (1.16x) |
+
+The gain shrinks as the context grows, because attention over the cache (which the patch doesn't change) takes
+a bigger share of each token.
+
 ## Build and run
 The kernels are in the llama.cpp patch: see [../llama.cpp](../llama.cpp) for building, the env switches and
 `bench.sh` (stock vs patched, same binary). Test system: one MI50 32 GB, see [../llama.cpp](../llama.cpp#test-system).

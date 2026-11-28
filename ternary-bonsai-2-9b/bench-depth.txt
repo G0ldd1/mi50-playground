@@ -1,0 +1,11 @@
+llama-bench -p 0 -n 128 -d 0,4096,16384,32768 -fa 1 -r 2
+### Ternary-Bonsai-2-9B-Q2_0.gguf kernels=0
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |           tg128 |         75.38 ± 0.28 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         68.15 ± 0.02 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         58.76 ± 0.09 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         52.97 ± 0.18 |
+### Ternary-Bonsai-2-9B-Q2_0.gguf kernels=1
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |           tg128 |         90.07 ± 0.46 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         80.68 ± 0.20 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         68.69 ± 0.31 |
+| qwen35 9B Q2_0                 |   2.37 GiB |     8.95 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         61.65 ± 0.04 |

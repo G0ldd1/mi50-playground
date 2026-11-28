@@ -1,0 +1,11 @@
+llama-bench -p 0 -n 128 -d 0,4096,16384,32768 -fa 1 -r 2
+### Ternary-Bonsai-2.5-27B-Q2_0.gguf kernels=0
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |           tg128 |         26.61 ± 1.05 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         22.28 ± 0.01 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         18.76 ± 0.06 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         16.87 ± 0.02 |
+### Ternary-Bonsai-2.5-27B-Q2_0.gguf kernels=1
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |           tg128 |         32.88 ± 1.70 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         26.51 ± 0.01 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         22.08 ± 0.09 |
+| qwen35 27B Q2_0                |   7.14 GiB |    26.90 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         19.49 ± 0.09 |
