@@ -15,7 +15,7 @@ runs on GCN cards (MI50 / MI60 / Radeon VII); CUDA and other HIP builds don't ch
 
 ## Upstream: current llama.cpp master
 The Q1_0 / Q2_0 kernels are submitted upstream as [ggml-org/llama.cpp#33258](https://github.com/ggml-org/llama.cpp/pull/33258).
-That version is `upstream-pr-q1q2.patch` here: it applies to current master (`ec3dac2`, 2026-11-28), has no env
+That version is `upstream-pr-q1q2.patch` here (the PR as revised for review: the kernel lives inside `mmvq.cu` behind a GCN check instead of its own file; same kernel code): it applies to current master (`ec3dac2`, 2026-11-28), has no env
 switches, and only runs on gfx906. `test-backend-ops` passes (MUL_MAT, MUL_MAT_FUSION, MUL_MAT_ADD, MUL_MAT_ID).
 
 | Model | Quant | Decode, llama.cpp master | With the PR | Prefill (pp512) |
