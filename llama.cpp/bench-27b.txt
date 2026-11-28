@@ -1,0 +1,33 @@
+== Q2_K MMQ (256 threads) vs hipBLAS, pp512, IQ2_S file  17:40
+Q2K_MMQ=1         130.05 ± 0.21 
+Q2K_MMQ=0         230.57 ± 0.94 
+Q2K_MMQ=1         129.81 ± 0.17 
+Q2K_MMQ=0         228.05 ± 1.10 
+model Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 223.86 tok/s, on 221.57 tok/s
+pp run 2: kernels off 222.69 tok/s, on 222.94 tok/s
+pp run 3: kernels off 222.66 tok/s, on 219.10 tok/s
+median pp: kernels off 222.7 tok/s, on 221.6 tok/s, 0.99x
+tg run 1: kernels off 18.85 tok/s, on 28.27 tok/s
+tg run 2: kernels off 18.69 tok/s, on 28.85 tok/s
+tg run 3: kernels off 18.48 tok/s, on 27.94 tok/s
+median tg: kernels off 18.7 tok/s, on 28.3 tok/s, 1.51x
+model Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 228.14 tok/s, on 219.72 tok/s
+pp run 2: kernels off 221.10 tok/s, on 220.51 tok/s
+pp run 3: kernels off 218.79 tok/s, on 220.85 tok/s
+median pp: kernels off 221.1 tok/s, on 220.5 tok/s, 1.00x
+tg run 1: kernels off 17.93 tok/s, on 27.26 tok/s
+tg run 2: kernels off 17.77 tok/s, on 27.76 tok/s
+tg run 3: kernels off 17.44 tok/s, on 27.33 tok/s
+median tg: kernels off 17.8 tok/s, on 27.3 tok/s, 1.54x
+model Ternary-Bonsai-2.5-27B-Q2_0.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 235.45 tok/s, on 234.17 tok/s
+pp run 2: kernels off 234.73 tok/s, on 235.03 tok/s
+pp run 3: kernels off 234.92 tok/s, on 236.80 tok/s
+median pp: kernels off 234.9 tok/s, on 235.0 tok/s, 1.00x
+tg run 1: kernels off 26.57 tok/s, on 33.46 tok/s
+tg run 2: kernels off 27.09 tok/s, on 34.01 tok/s
+tg run 3: kernels off 27.04 tok/s, on 33.34 tok/s
+median tg: kernels off 27.0 tok/s, on 33.5 tok/s, 1.24x
+== DONE 17:50

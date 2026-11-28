@@ -21,8 +21,39 @@ git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout 
 git apply /path/to/upstream-pr-q1q2.patch
 ```
 
+## Qwen3.8-27B and Ternary-Bonsai-2.5-27B (full patch)
+Three dense 27B files that fit one MI50 with room for long context. The patch adds kernels for IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS and Q2_K (the types these files are made of). It also sends dense Q2_K prefill to hipBLAS on gfx906, because
+llama.cpp's Q2_K MMQ kernel spills registers there (a known upstream problem, see
+[#29910](https://github.com/ggml-org/llama.cpp/pull/29910)).
+
+| Model | File | Decode, stock | With the patch | Prefill (pp512), stock | With the patch |
+|---|---|---|---|---|---|
+| Qwen3.8-27B | [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) IQ2_S (8.6 GiB) | 18.7 tok/s | **28.3 tok/s (1.51x)** | 152 tok/s | **~222 tok/s (1.46x)** |
+| Qwen3.8-27B | [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF) IQ3_XXS (9.4 GiB) | 17.8 tok/s | **27.3 tok/s (1.54x)** | 161 tok/s | **~221 tok/s (1.37x)** |
+| Ternary-Bonsai-2.5-27B | Q2_0 (7.1 GiB) | 27.0 tok/s | **33.5 tok/s (1.24x)** | 235 tok/s | 235 tok/s (same) |
+
+`bench.sh`, one MI50 32 GB at a 190 W power cap, `-ngl 99 -fa 1`, tg128 and pp512, 3 runs (`bench-27b.txt`).
+`test-backend-ops -o MUL_MAT` passes.
+
+### Against other gfx906 forks
+[rayakame/llama.cpp-gfx906](https://github.com/rayakame/llama.cpp-gfx906) v0.7.1 (its Docker image
+`b12230-v0.7.1`) is the fastest Qwen3.8-27B fork for the MI50 that we know of. We ran it on the same card, same
+files and same power cap, in the order ours / theirs / theirs / ours (`bench-27b-vs-rayakame.txt`):
+
+| File | Decode, this patch | Decode, rayakame | Prefill, this patch | Prefill, rayakame |
+|---|---|---|---|---|
+| Qwen3.8-27B GSQ IQ2_S | **29.2 tok/s** | crashes (see below) | **231 tok/s** | 189 tok/s |
+| Qwen3.8-27B GSQ IQ3_XXS | **27.7 tok/s** | crashes | **232 tok/s** | 213 tok/s |
+| Ternary-Bonsai-2.5-27B Q2_0 | **33.3 tok/s** | 27.7 tok/s | 249 tok/s | **254 tok/s** |
+
+rayakame's decode stops on both GSQ files with a memory fault in its `gated_delta_net_decode` kernel
+(`HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION`), with our flags and with theirs (`-b 2048 -ub 2048`). It may be specific
+to these files or to our setup. rayakame is faster on the files it is tuned for (its own table: UD-IQ3_XXS tg128
+31.6 tok/s, pp512 308, and much more with MTP drafting, which this patch doesn't do); those weren't run here.
+
 ## The full patch (`b54752d`)
-`gfx906-kernels.patch` has more kernels (the K-quants, IQ quants, MXFP4 / Q8_0) and env switches for A/B testing. On
+`gfx906-kernels.patch` has more kernels (the K-quants, IQ quants, MXFP4 / Q8_0, the 27B files above) and env switches for A/B testing. On
 its own base commit:
 
 | Model | Quant | Decode, stock llama.cpp | With the patch |
@@ -89,8 +120,9 @@ activations' exact sum. The activations stay in registers across the rows of a b
 
 ## Kernels
 - One matrix-vector kernel for the K-quants and IQ quants: lanes own fixed 32-weight chunks and keep their activations in
-  registers across several rows, and a block's scales are loaded once and shared with `__shfl`. Covers Q1_0, Q2_0, Q3_K,
-  Q4_K, Q5_K, Q6_K, IQ3_S, IQ4_XS and IQ4_NL
+  registers across several rows, and a block's scales are loaded once and shared with `__shfl`. Covers Q1_0, Q2_0, Q2_K,
+  Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and IQ4_NL. The IQ2 / IQ3 grids and sign masks
+  are read from tables in LDS
 - A second kernel for the 32-weight block types (MXFP4 and Q8_0): rows of any multiple of 32, MoE expert ids, and bias,
   gate bias and the GLU ops fused the same way the stock kernel does them
 - Rows a block are picked per type and shape (measured on an MI50)
@@ -103,6 +135,8 @@ prints the worst difference per shape.
 |---|---|
 | `GGML_G906_MMVQ=0` | all of the K-quant / IQ / low-bit kernels off (stock llama.cpp) |
 | `GGML_G906_MMVQ_LB=0` | only Q1_0 and Q2_0 back on the stock kernel |
+| `GGML_G906_MMVQ_IQX=0` | only IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / Q2_K back on the stock kernel |
+| `GGML_G906_Q2K_MMQ=1` | dense Q2_K prefill back on llama.cpp's MMQ kernel instead of hipBLAS |
 | `GGML_G906_MX=0` | the MXFP4 / Q8_0 kernel off |
 | `GGML_G906_MMVQ_CHECK=1` | run the stock kernel too and print the difference |
 

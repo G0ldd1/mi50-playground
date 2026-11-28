@@ -1,3 +1,85 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 36390a6..f2a754c 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -249,3 +249,65 @@ Chat template and parser:
+ 
+ Testing:
+ - [Slice model](skills/slice-model/SKILL.md) - build a small slice (few layers/experts) of a big HF model without downloading the full weights, to test conversion and inference
++
++## This fork: AMD MI50 / gfx906 decode kernels (for agents)
++
++This fork adds gfx906 (MI50 / MI60 / Radeon VII) kernels for the quantized matrix-vector products that dominate
++single-stream decode. Everything lives in one header, `ggml/src/ggml-cuda/g906-mmvq.cuh`, hooked at the top of
++`mul_mat_vec_q_switch_ncols_dst` in `ggml/src/ggml-cuda/mmvq.cu`. On any other GPU, type or shape the stock kernel runs.
++
++**What it covers.**
++- Types: Q4_K, Q5_K and IQ4_XS weights. Q6_K and the rest stay on the stock kernel.
++- Shapes: 1 to 4 activation columns (decode, and speculative / MTP verify batches up to 4). The row length must be a
++  multiple of 256 and at most 32768. No `ids` (MoE) and one channel / sample.
++- Fusion: with 1 column, llama.cpp's fused gate + SWIGLU (gate/up) and the fused bias add are done in the kernel.
++
++**How the kernel works (`mmvq1_kernel`).**
++- A block of up to 256 threads takes R = 2 rows. Each lane owns fixed 32-value chunks of
++  the row (`CPT` of them), loads their q8_1 activations for all columns once, and keeps them in registers for every
++  row of the block.
++- Each lane then issues all of its weight loads (16 bytes of quants a chunk) for all R rows before any math.
++- A super-block's header (scales, mins, d) comes as one dword per lane, shared inside the 8-lane group with `__shfl`.
++  A 16-byte header load per lane cost as much L1 throughput as the quants themselves.
++- Partials are summed with a wave butterfly, then across waves through 4 x R x NC floats of LDS.
++
++**Results (one MI50 32 GB, Huihui Qwen3.8-27B UD Q4_K_M, `llama-bench -ngl 99 -fa 1`).**
++
++| | stock | this fork |
++|---|---|---|
++| tg128 (tok/s) | 24.3 | **28.2** (+16%) |
++| pp2 / pp3 / pp4 | 38.5 / 47.4 / 53.4 | 40.0 / **52.0** / **56.5** |
++| pp6 / pp8 | 66.1 / 73.0 | same (stock kernel; the multi-column variant lost above 4) |
++| llama-server greedy chat replies, no draft (tok/s, 2 prompts) | 19.8 / 16.8 | **23.3 / 19.6** |
++| llama-server with MTP draft 3 | 32.9 / 21.9 | 33.6 / 22.4 (+2%) |
++
++The server numbers ran with the card's power cap floating at 130-166 W (a heat guard), cooled to the same temperature
++before each run. With MTP most of a verify step goes to other kernels, so the gain there is small.
++
++Effective bandwidth per shape: fused gate/up 630-690 GB/s, K = 5120 rows ~610, K = 17408 (down) ~500-530.
++
++**Correctness.**
++- `GGML_G906_MMVQ_CHECK=1` runs this kernel and the stock one on every call and prints the max difference
++  (`<-- BAD` when it is above 1% of the largest output). Every shape of the 27B model passes, with differences
++  around 1e-6.
++- KLD vs the stock build at the same micro-batch (`llama-perplexity -c 512 --chunks 6`, `-ub 1` and `-ub 3`, so the
++  decode kernels run): mean KLD 0.0004, PPL ratio 0.999-1.000, same top token 98.4-98.9%. That is the rounding noise
++  floor: the stock build at `-ub 1` vs the stock build at `-ub 3` also gives KLD 0.0004 and 98.5%.
++
++**Switches (environment).**
++- `GGML_G906_MMVQ=0`: turn the fork's kernel off (stock everywhere).
++- `GGML_G906_MMVQ_COLS=N`: use it up to N columns (default 4; 1 = decode only).
++- `GGML_G906_MMVQ_CHECK=1`: compare against stock (slow; for testing).
++
++**Build** (ROCm 6.4+ dropped gfx906, so this uses the community image): `./build-gfx906.sh` (targets in `TARGETS`,
++default llama-server llama-bench llama-cli llama-perplexity; output in `build-906/bin`). Run the binaries in the same
++image, or with the build tree mounted at the same path (the shared libraries are found by rpath).
++
++**gfx906 lessons behind it.**
++- Memory loads finish in order (`vmcnt`), so load activations first, then weights, then do the math.
++- A runtime branch or guarded load between a prefetch and its use forces `s_waitcnt vmcnt(0)`. Clamp indices and
++  mask the result instead.
++- The limit on this card is often L1 / texture-address throughput, not DRAM: don't make every lane re-read shared
++  data. Keep activations in registers across rows and share headers by shuffles.
++- More rows a block (R = 4, 8) or a loop over row pairs costs registers and occupancy and was slower than R = 2.
++- Each launch costs ~5 us; small kernels add up (~7 ms a token here), so fusion matters.
+diff --git a/README.md b/README.md
+index 80b73cc..df00286 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,7 @@
+ # llama.cpp
+ 
++> **This fork:** gfx906 (AMD MI50 / MI60 / Radeon VII) decode kernels for Q4_K / Q5_K / IQ4_XS weights (+16% single-stream decode on Qwen3.8-27B Q4_K_M, same output quality). Build with `./build-gfx906.sh`; details, results and switches for agents in [AGENTS.md](AGENTS.md#this-fork-amd-mi50--gfx906-decode-kernels-for-agents).
++
+ ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+ 
+ <div align="center">
 diff --git a/build-gfx906.sh b/build-gfx906.sh
 new file mode 100755
 index 0000000..22ea10f
@@ -19,10 +101,10 @@ index 0000000..22ea10f
 +"
 diff --git a/ggml/src/ggml-cuda/g906-mmvq.cuh b/ggml/src/ggml-cuda/g906-mmvq.cuh
 new file mode 100644
-index 0000000..5948921
+index 0000000..92a63dd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g906-mmvq.cuh
-@@ -0,0 +1,912 @@
+@@ -0,0 +1,1209 @@
 +// g906-mmvq.cuh - gfx906 (MI50 / MI60 / Radeon VII) matrix-vector kernels for decode and short verify batches.
 +//
 +// llama.cpp's generic MMVQ reads the weights in 4-byte pieces spread over a block, which on gfx906 reaches ~470-540
@@ -423,6 +505,243 @@ index 0000000..5948921
 +// Lanes own fixed K chunks (activations kept in registers across R rows); a super-block's
 +// header comes as one dword a lane and is shared inside the 8-lane group by shuffles (a 16-byte header load per lane
 +// cost as much L1 throughput as the quants themselves).
++
++// G906_IQ_LDS: the IQ2 / IQ3_XXS grids in LDS (1, filled by each block) or read from global memory through the caches (0)
++#ifndef G906_IQ_LDS
++#define G906_IQ_LDS 1
++#endif
++#if G906_IQ_LDS
++#define G906_TAB(lds, glob, T, i) (lds[i])
++#else
++#define G906_TAB(lds, glob, T, i) (((const T *) glob)[i])
++#endif
++// per-byte sign flip of 4 int8 magnitudes by a 4-bit mask (bit j = byte j): magnitudes are never 0, so no carry
++static __device__ __forceinline__ uint32_t g906_sflip(uint32_t g, uint32_t nib) {
++    const uint32_t msk = (((nib & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu;
++    return (g ^ msk) + (msk & 0x01010101u);
++}
++
++// G906_IQ_SGN=1: the signs as byte masks from LDS tables (8 signs -> 2 dwords of 0x00 / 0xFF) instead of computed
++#ifndef G906_IQ_SGN
++#define G906_IQ_SGN 1   // kernel-lab mmvqgsq: x1.07 on the IQ2 / IQ3_XXS matvecs
++#endif
++__shared__ uint2 g906_sb_tab[256];   // a sign byte -> its masks
++__shared__ uint2 g906_ks_tab[128];   // a 7-bit sign index -> the masks of its 8 signs (the 8th = parity)
++static __device__ __forceinline__ uint2 g906_smask(uint32_t b) {
++    return make_uint2(((((b & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu), (((((b >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 0xFFu));
++}
++static __device__ __forceinline__ void g906_sgn_fill(int t, int n, bool sb) {
++#if G906_IQ_SGN
++    if (sb) { for (int i = t; i < 256; i += n) g906_sb_tab[i] = g906_smask((uint32_t) i); }
++    else    { for (int i = t; i < 128; i += n) g906_ks_tab[i] = g906_smask((uint32_t) i | (((uint32_t) __builtin_popcount(i) & 1u) << 7)); }
++#endif
++}
++static __device__ __forceinline__ uint32_t g906_sapply(uint32_t g, uint32_t m) { return (g ^ m) + (m & 0x01010101u); }
++
++// IQ3_XXS: 98-byte super-block (d, qs[64] grid indices, 8 dwords of scales and signs). Chunk c = 32 weights: index
++// bytes 8c..8c+7 (each picks 4 magnitudes from iq3xxs_grid) and tail dword c: 4 x 7-bit sign indices (the 8th sign of
++// a group is the parity) and the scale in bits 28..31; value = d * (0.5 + ls) / 2 * grid * sign.
++__shared__ uint32_t g906_iq3xxs_tab[256];
++template <> struct kq<GGML_TYPE_IQ3_XXS> {
++    static constexpr int BS = 98;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float dl; };
++    struct W { uint32_t d, sg; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) {
++        s.dl = h2f_lo(w.d) * (float) (2 * (int) (w.sg >> 28) + 1) * 0.25f;
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            const uint32_t s7 = (w.sg >> (7 * l)) & 127u;
++#if G906_IQ_SGN
++            const uint2 sm = g906_ks_tab[s7];
++#else
++            const uint32_t s8 = s7 | (((uint32_t) __builtin_popcount(s7) & 1u) << 7);
++#endif
++#pragma unroll
++            for (int h = 0; h < 2; ++h) {
++                const int m = 2 * l + h;
++                const uint32_t qb = ((m < 4 ? w.q.x : w.q.y) >> (8 * (m & 3))) & 255u;
++#if G906_IQ_SGN
++                const uint32_t gv = g906_sapply(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), h ? sm.y : sm.x);
++#else
++                const uint32_t gv = g906_sflip(G906_TAB(g906_iq3xxs_tab, iq3xxs_grid, uint32_t, qb), s8 >> (4 * h));
++#endif
++                r = dot4((int) gv, (int) (m < 4 ? v.a[m] : v.b[m - 4]), r);
++            }
++        }
++        return v.d * s.dl * (float) r;
++    }
++};
++template <> struct ktab<GGML_TYPE_IQ3_XXS> {
++    static constexpr int N = G906_IQ_LDS ? 256 : 0;
++    static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false); for (int i = t; i < N; i += n) g906_iq3xxs_tab[i] = iq3xxs_grid[i]; }
++};
++
++// IQ2_S: 82-byte super-block (d, qs[32] grid index low bytes, qs[32] signs, qh[8], scales[8]). Chunk c = 32 weights:
++// index bytes 4c..4c+3, with 2 high bits each from qh[c] (bits 2l, 2l+1), pick 8 magnitudes from iq2s_grid; sign byte
++// 32+4c+l; scales[c]: low nibble for the first 16 weights, high nibble for the rest; value = d * (0.5 + ls) / 4.
++__shared__ uint2 g906_iq2s_tab[1024];
++template <> struct kq<GGML_TYPE_IQ2_S> {
++    static constexpr int BS = 82;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float d0, d1; uint32_t qh; };
++    struct W { uint32_t d, qhw, scw, q, sg; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        const float d = h2f_lo(w.d) * 0.125f;
++        const uint32_t sc = (w.scw >> (8 * (c & 3))) & 255u;
++        s.d0 = d * (float) (2 * (int) (sc & 15u) + 1);
++        s.d1 = d * (float) (2 * (int) (sc >> 4) + 1);
++        s.qh = (w.qhw >> (8 * (c & 3))) & 255u;
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r0 = 0, r1 = 0;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            const uint32_t idx = ((w.q >> (8 * l)) & 255u) | (((s.qh >> (2 * l)) & 3u) << 8);
++            const uint2 g = G906_TAB(g906_iq2s_tab, iq2s_grid, uint2, idx);
++            const uint32_t sb = (w.sg >> (8 * l)) & 255u;
++#if G906_IQ_SGN
++            const uint2 sm = g906_sb_tab[sb];
++            const int g0 = (int) g906_sapply(g.x, sm.x), g1 = (int) g906_sapply(g.y, sm.y);
++#else
++            const int g0 = (int) g906_sflip(g.x, sb), g1 = (int) g906_sflip(g.y, sb >> 4);
++#endif
++            if (l < 2) { r0 = dot4(g0, (int) v.a[2 * l], r0); r0 = dot4(g1, (int) v.a[2 * l + 1], r0); }
++            else       { r1 = dot4(g0, (int) v.b[2 * l - 4], r1); r1 = dot4(g1, (int) v.b[2 * l - 3], r1); }
++        }
++        return v.d * (s.d0 * (float) r0 + s.d1 * (float) r1);
++    }
++};
++template <> struct ktab<GGML_TYPE_IQ2_S> {
++    static constexpr int N = G906_IQ_LDS ? 1024 : 0;
++    static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, true);
++        for (int i = t; i < N; i += n) { const uint64_t g = iq2s_grid[i]; g906_iq2s_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
++    }
++};
++
++
++// 7-bit sign index -> 8 signs (the 8th is the parity of the 7)
++static __device__ __forceinline__ uint32_t g906_ks8(uint32_t s7) { s7 &= 127u; return s7 | (((uint32_t) __builtin_popcount(s7) & 1u) << 7); }
++
++// IQ2_XXS: 66-byte super-block (d, 8 x (4 grid index bytes, dword of 4 x 7-bit signs + scale in bits 28..31)). Chunk c
++// = 32 weights = bytes 2+8c..9+8c; each index picks 8 magnitudes from iq2xxs_grid; value = d * (0.5 + ls) / 4.
++__shared__ uint2 g906_iq2xxs_tab[256];
++template <> struct kq<GGML_TYPE_IQ2_XXS> {
++    static constexpr int BS = 66;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float dl; };
++    struct W { uint32_t d; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) {
++        s.dl = h2f_lo(w.d) * (float) (2 * (int) (w.q.y >> 28) + 1) * 0.125f;
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r = 0;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            const uint2 g = G906_TAB(g906_iq2xxs_tab, iq2xxs_grid, uint2, (w.q.x >> (8 * l)) & 255u);
++#if G906_IQ_SGN
++            const uint2 sm = g906_ks_tab[(w.q.y >> (7 * l)) & 127u];
++            const int g0 = (int) g906_sapply(g.x, sm.x), g1 = (int) g906_sapply(g.y, sm.y);
++#else
++            const uint32_t s8 = g906_ks8(w.q.y >> (7 * l));
++            const int g0 = (int) g906_sflip(g.x, s8), g1 = (int) g906_sflip(g.y, s8 >> 4);
++#endif
++            if (l < 2) { r = dot4(g0, (int) v.a[2 * l], r); r = dot4(g1, (int) v.a[2 * l + 1], r); }
++            else       { r = dot4(g0, (int) v.b[2 * l - 4], r); r = dot4(g1, (int) v.b[2 * l - 3], r); }
++        }
++        return v.d * s.dl * (float) r;
++    }
++};
++template <> struct ktab<GGML_TYPE_IQ2_XXS> {
++    static constexpr int N = G906_IQ_LDS ? 256 : 0;
++    static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false);
++        for (int i = t; i < N; i += n) { const uint64_t g = iq2xxs_grid[i]; g906_iq2xxs_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
++    }
++};
++
++// IQ2_XS: 74-byte super-block (d, qs[32] uint16: 9-bit index into iq2xs_grid + 7-bit signs, scales[8]). Chunk c = 32
++// weights = qs[4c..4c+3] (bytes 2+8c..9+8c) and scales[c]: low nibble for the first 16 weights, high nibble for the
++// rest; value = d * (0.5 + ls) / 4.
++__shared__ uint2 g906_iq2xs_tab[512];
++template <> struct kq<GGML_TYPE_IQ2_XS> {
++    static constexpr int BS = 74;
++    typedef kq<GGML_TYPE_IQ4_XS>::Y Y;
++    struct S { float d0, d1; };
++    struct W { uint32_t d, scw; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) { kq<GGML_TYPE_IQ4_XS>::load_y(y, c, v); }
++    static __device__ __forceinline__ void prep(const W & w, int c, S & s) {
++        const float d = h2f_lo(w.d) * 0.125f;
++        const uint32_t sc = (w.scw >> (8 * (c & 3))) & 255u;
++        s.d0 = d * (float) (2 * (int) (sc & 15u) + 1);
++        s.d1 = d * (float) (2 * (int) (sc >> 4) + 1);
++    }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int) {
++        int r0 = 0, r1 = 0;
++#pragma unroll
++        for (int l = 0; l < 4; ++l) {
++            const uint32_t q = ((l < 2 ? w.q.x : w.q.y) >> (16 * (l & 1))) & 0xFFFFu;
++            const uint2 g = G906_TAB(g906_iq2xs_tab, iq2xs_grid, uint2, q & 511u);
++#if G906_IQ_SGN
++            const uint2 sm = g906_ks_tab[q >> 9];
++            const int g0 = (int) g906_sapply(g.x, sm.x), g1 = (int) g906_sapply(g.y, sm.y);
++#else
++            const uint32_t s8 = g906_ks8(q >> 9);
++            const int g0 = (int) g906_sflip(g.x, s8), g1 = (int) g906_sflip(g.y, s8 >> 4);
++#endif
++            if (l < 2) { r0 = dot4(g0, (int) v.a[2 * l], r0); r0 = dot4(g1, (int) v.a[2 * l + 1], r0); }
++            else       { r1 = dot4(g0, (int) v.b[2 * l - 4], r1); r1 = dot4(g1, (int) v.b[2 * l - 3], r1); }
++        }
++        return v.d * (s.d0 * (float) r0 + s.d1 * (float) r1);
++    }
++};
++template <> struct ktab<GGML_TYPE_IQ2_XS> {
++    static constexpr int N = G906_IQ_LDS ? 512 : 0;
++    static __device__ __forceinline__ void fill(int t, int n) { g906_sgn_fill(t, n, false);
++        for (int i = t; i < N; i += n) { const uint64_t g = iq2xs_grid[i]; g906_iq2xs_tab[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32)); }
++    }
++};
++
++
++// Q2_K: 84-byte super-block (scales[16]: low nibble scale, high nibble min of 16 weights; qs[64]; d, dmin). Weight
++// 128n + 32j + l is (qs[32n + l] >> 2j) & 3 with sub-block 8n + 2j + l / 16. Chunk c = 4n + m takes qs bytes 8c..8c+7
++// and all 4 shifts: 4 groups of 8 weights (l = 8m..8m+7) from 4 different q8_1 blocks (4n + j), so a lane loads 8 bytes
++// of quants and 4 x 8 activations; the scale bytes come from lanes 0..3 of the group and d / dmin from lane 4.
++template <> struct kq<GGML_TYPE_Q2_K> {
++    static constexpr int BS = 84;
++    struct Y { uint2 a[4]; float d[4]; int s[4]; };
++    struct S { float d, dmin; };
++    struct W { uint32_t dm, s0, s1; uint2 q; };
++    static __device__ __forceinline__ void load_y(const block_q8_1 * y, int c, Y & v) {
++        const int n = c >> 2, m = c & 3;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const block_q8_1 * yb = y + 4 * n + j;
++            v.a[j] = *(const uint2 *) (yb->qs + 8 * m);
++            v.d[j] = __low2float(yb->ds);
++            v.s[j] = dot4(0x01010101, (int) v.a[j].x, dot4(0x01010101, (int) v.a[j].y, 0));
++        }
++    }
++    static __device__ __forceinline__ void prep(const W & w, int, S & s) { s.d = h2f_lo(w.dm); s.dmin = h2f_hi(w.dm); }
++    static __device__ __forceinline__ float dot(const W & w, const S & s, const Y & v, int c) {
++        const int hb = (c & 3) >> 1;
++        float acc = 0.0f;
++#pragma unroll
++        for (int j = 0; j < 4; ++j) {
++            const int k = hb + 2 * j;
++            const uint32_t sc = ((k < 4 ? w.s0 : w.s1) >> (8 * (k & 3))) & 255u;
++            const int qi = dot4((int) ((w.q.x >> (2 * j)) & 0x03030303u), (int) v.a[j].x,
++                                dot4((int) ((w.q.y >> (2 * j)) & 0x03030303u), (int) v.a[j].y, 0));
++            acc += v.d[j] * (s.d * (float) ((int) (sc & 15u) * qi) - s.dmin * (float) ((int) (sc >> 4) * v.s[j]));
++        }
++        return acc;
++    }
++};
 +template <ggml_type type> struct kq2;
 +template <> struct kq2<GGML_TYPE_Q4_K> {
 +    typedef kq<GGML_TYPE_Q4_K> Q;
@@ -519,6 +838,57 @@ index 0000000..5948921
 +        w.d = ldw<unsigned short>(blk + 18 * c); w.q = ldw16(blk + 18 * c + 2);
 +    }
 +    static __device__ __forceinline__ void full(const Wr & r, int, int, Q::W & w) { w = r; }
++};
++template <> struct kq2<GGML_TYPE_IQ3_XXS> {
++    typedef kq<GGML_TYPE_IQ3_XXS> Q;
++    struct Wr { uint32_t d, sg; uint2 q; };
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        w.d = ldw<uint32_t>(blk); w.q = ldw<uint2>(blk + 2 + 8 * c); w.sg = ldw<uint32_t>(blk + 66 + 4 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int, int, Q::W & w) { w.d = r.d; w.sg = r.sg; w.q = r.q; }
++};
++template <> struct kq2<GGML_TYPE_IQ2_S> {
++    typedef kq<GGML_TYPE_IQ2_S> Q;
++    struct Wr { uint32_t hd, q, sg; };   // lanes c % 8 = 0: d, 1-2: qh dwords, 3-4: scale dwords, 5-7: d again
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const int k = c & 7;
++        w.hd = ldw<uint32_t>(blk + (k >= 1 && k <= 4 ? 66 + 4 * (k - 1) : 0));
++        w.q = ldw<uint32_t>(blk + 2 + 4 * c); w.sg = ldw<uint32_t>(blk + 34 + 4 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.d = __shfl(r.hd, base + 0, 64); w.qhw = __shfl(r.hd, base + 1 + (c >> 2), 64); w.scw = __shfl(r.hd, base + 3 + (c >> 2), 64);
++        w.q = r.q; w.sg = r.sg;
++    }
++};
++template <> struct kq2<GGML_TYPE_IQ2_XXS> {
++    typedef kq<GGML_TYPE_IQ2_XXS> Q;
++    struct Wr { uint32_t d; uint2 q; };
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) { w.d = ldw<uint32_t>(blk); w.q = ldw<uint2>(blk + 2 + 8 * c); }
++    static __device__ __forceinline__ void full(const Wr & r, int, int, Q::W & w) { w.d = r.d; w.q = r.q; }
++};
++template <> struct kq2<GGML_TYPE_IQ2_XS> {
++    typedef kq<GGML_TYPE_IQ2_XS> Q;
++    struct Wr { uint32_t hd; uint2 q; };   // lanes c % 8 = 1-2: scale dwords, others: d
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const int k = c & 7;
++        w.hd = ldw<uint32_t>(blk + (k == 1 ? 66 : k == 2 ? 70 : 0)); w.q = ldw<uint2>(blk + 2 + 8 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        w.d = __shfl(r.hd, base + 0, 64); w.scw = __shfl(r.hd, base + 1 + (c >> 2), 64); w.q = r.q;
++    }
++};
++template <> struct kq2<GGML_TYPE_Q2_K> {
++    typedef kq<GGML_TYPE_Q2_K> Q;
++    struct Wr { uint32_t hd; uint2 q; };   // lanes c % 8 = 0..3: scale dwords, 4..7: d / dmin
++    static __device__ __forceinline__ void load(const uint8_t * blk, int c, Wr & w) {
++        const int k = c & 7;
++        w.hd = ldw<uint32_t>(blk + (k < 4 ? 4 * k : 80)); w.q = ldw<uint2>(blk + 16 + 8 * c);
++    }
++    static __device__ __forceinline__ void full(const Wr & r, int base, int c, Q::W & w) {
++        const int n = c >> 2;
++        w.dm = __shfl(r.hd, base + 4, 64); w.s0 = __shfl(r.hd, base + 2 * n, 64); w.s1 = __shfl(r.hd, base + 2 * n + 1, 64);
++        w.q = r.q;
++    }
 +};
 +template <> struct kq2<GGML_TYPE_Q6_K> {
 +    typedef kq<GGML_TYPE_Q6_K> Q;
@@ -824,6 +1194,8 @@ index 0000000..5948921
 +        case GGML_TYPE_Q4_K:   return bias ? 3 : gate ? 2 : 4;
 +        case GGML_TYPE_Q5_K:   return bias || gate ? 2 : 3;
 +        case GGML_TYPE_Q6_K:   return bias || gate ? 2 : nrows_x >= 65536 ? 8 : 4;
++        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_Q2_K:
++            return bias || gate ? 4 : 8;   // kernel-lab mmvqgsq: the LDS grid fill is shared by more rows (x1.17 at K 5120-6144)
 +        default:               return 2;
 +    }
 +}
@@ -835,7 +1207,10 @@ index 0000000..5948921
 +                     int stride_col_dst, int nchannels_dst, int nsamples_dst, cudaStream_t stream) {
 +    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_IQ4_XS &&
 +                  type != GGML_TYPE_Q6_K && type != GGML_TYPE_IQ4_NL && type != GGML_TYPE_Q3_K && type != GGML_TYPE_IQ3_S &&
-+                  type != GGML_TYPE_Q1_0 && type != GGML_TYPE_Q2_0) {
++                  type != GGML_TYPE_Q1_0 && type != GGML_TYPE_Q2_0 &&
++                  type != GGML_TYPE_IQ2_S && type != GGML_TYPE_IQ3_XXS &&
++                  type != GGML_TYPE_IQ2_XXS && type != GGML_TYPE_IQ2_XS &&
++                  type != GGML_TYPE_Q2_K) {
 +        return false;
 +    } else {
 +        static const bool on = [] { const char * e = getenv("GGML_G906_MMVQ"); return e == nullptr || atoi(e) != 0; }();
@@ -851,6 +1226,10 @@ index 0000000..5948921
 +        // GGML_G906_MMVQ_LB=0: the low-bit types (Q1_0, Q2_0) back on the stock kernel
 +        static const bool lb = [] { const char * e = getenv("GGML_G906_MMVQ_LB"); return e == nullptr || atoi(e) != 0; }();
 +        if ((type == GGML_TYPE_Q1_0 || type == GGML_TYPE_Q2_0) && !lb) return false;
++        // GGML_G906_MMVQ_IQX=0: IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and Q2_K back on the stock kernel
++        static const bool iqx = [] { const char * e = getenv("GGML_G906_MMVQ_IQX"); return e == nullptr || atoi(e) != 0; }();
++        if ((type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS ||
++             type == GGML_TYPE_Q2_K) && !iqx) return false;
 +        if (!on || ncols_dst < 1 || ncols_dst > max_cols || ids != nullptr || nchannels_dst != 1 || nsamples_dst != 1 ||
 +            ncols_x % 256 != 0 || ncols_x > 32768) {
 +            return false;
@@ -1337,6 +1716,28 @@ index 0000000..62ab67b
 +
 +} // namespace g906mx
 +#endif
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 2e61997..761062f 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -511,6 +511,17 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+         return true;
+     }
+ 
++    // gfx906: the Q2_K MMQ kernel is ~8x slower than the other types here (Qwen3.8-27B GSQ pp512: 35 ms a call, 42% of
++    // the prefill); dequantization + hipBLAS is faster. GGML_G906_Q2K_MMQ=1 keeps MMQ.
++    if (cc == GGML_CUDA_CC_VEGA20 && n_experts == 0) {   // (test) GGML_G906_BLAS=<type ids, comma separated>: these types to hipBLAS
++        static const std::string bl = [] { const char * e = getenv("GGML_G906_BLAS"); return std::string(e ? e : ""); }();
++        if (!bl.empty() && ("," + bl + ",").find("," + std::to_string((int) type) + ",") != std::string::npos) return false;
++    }
++    if (cc == GGML_CUDA_CC_VEGA20 && type == GGML_TYPE_Q2_K && n_experts == 0) {
++        static const bool q2k_mmq = [] { const char * e = getenv("GGML_G906_Q2K_MMQ"); return e != nullptr && atoi(e) != 0; }();
++        if (!q2k_mmq) return false;
++    }
++
+     // gfx900 (Vega 10), gfx909, and gfx90c lack native dp4a, losing to dequant + hipBLAS
+     // for dense matrices; keep MMQ only for MoE, where the
+     // hipBLAS path is much slower.
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
 index c6d895d..a930e88 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
