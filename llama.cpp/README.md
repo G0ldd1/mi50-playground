@@ -2,8 +2,9 @@
 
 `gfx906-kernels.patch` adds gfx906 decode kernels to [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) at
 commit `b54752d` (2026-11-15). They replace llama.cpp's stock HIP matrix-vector kernels (`mmvq`) for single-token
-decode and leave everything else alone, so prefill speed doesn't change. The code only runs on GCN cards (MI50 / MI60 /
-Radeon VII); CUDA and other HIP builds don't change.
+decode. The one prefill change: on gfx906, dense Q2_K matrix multiplications go to hipBLAS instead of llama.cpp's MMQ
+kernel, which spills registers there (`GGML_G906_Q2K_MMQ=1` undoes it). Other prefill code is untouched. The code only
+runs on GCN cards (MI50 / MI60 / Radeon VII); CUDA and other HIP builds don't change.
 
 ## Models
 | Model | Quant | Decode, stock | With the patch |
@@ -36,8 +37,10 @@ its own base commit:
 |---|---|---|---|
 | [Bonsai-8B](../bonsai-8b) | Q1_0 (1-bit) | 105.7 tok/s | 156.5 tok/s (1.48x) |
 | [Ternary-Bonsai-2-9B](../ternary-bonsai-2-9b) | Q2_0 (ternary) | 75.9 tok/s | 88.4 tok/s (1.17x) |
+| [Ternary-Bonsai-2.5-27B](../ternary-bonsai-2.5-27b) | Q2_0 (ternary) | 27.0 tok/s | 33.5 tok/s (1.24x) |
 
-One MI50 32 GB, flash attention on, all layers on the GPU. "Stock" is an unpatched build of the same commit.
+One MI50 32 GB, flash attention on, all layers on the GPU. "Stock" is an unpatched build of the same commit (the 27B
+row: `bench.sh`, kernels off vs on in the same binary, at a 190 W power cap).
 
 ## Kernels
 - One matrix-vector kernel for the K-quants and IQ quants: lanes own fixed 32-weight chunks and keep their activations in

@@ -1,7 +1,9 @@
 # Ternary-Bonsai-2.5-27B on gfx906
 
 ## Results (full patch, `b54752d`)
-Ternary-Bonsai-2.5-27B, file `Q2_0` (7.1 GiB, weights -1 / 0 / +1), dense 27B on one MI50 with room for long context.
+[prism-ml/Ternary-Bonsai-2.5-27B-GGUF](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF), file
+`Ternary-Bonsai-2.5-27B-Q2_0.gguf` (7.14 GiB, Q2_0: weights -1 / 0 / +1 as 2-bit codes plus one FP16 scale per 64). A dense
+27B that fits one MI50 with room for long context. Text only.
 
 | | Stock llama.cpp `b54752d` | With the patch |
 |---|---|---|
@@ -12,8 +14,17 @@ Ternary-Bonsai-2.5-27B, file `Q2_0` (7.1 GiB, weights -1 / 0 / +1), dense 27B on
 `test-backend-ops -o MUL_MAT` passes.
 
 Against [rayakame/llama.cpp-gfx906](https://github.com/rayakame/llama.cpp-gfx906) v0.7.1 (its Docker image
-`b12230-v0.7.1`), the fastest gfx906 fork we know of, on the same card, file and power cap, run in the order ours /
-theirs / theirs / ours (`bench-vs-rayakame.txt`): decode **33.3 tok/s** here vs 27.7 tok/s (+20%).
+`b12230-v0.7.1`), a gfx906 fork tuned for Qwen3.8 27B, on the same card, file and power cap, run in the order ours /
+theirs / theirs / ours (`bench-vs-rayakame.txt`): decode **33.3 tok/s** here vs 27.7 tok/s (+20%). Prefill is
+rayakame's: 254 vs 249 tok/s (pp512).
+
+## How
+The same Q2_0 kernel as [Ternary-Bonsai-2-9B](../ternary-bonsai-2-9b#with-the-full-patch-b54752d) (the "How" there):
+each lane reads 8 bytes of 2-bit codes for its 32 weights, unpacks them with shifts and a mask, and runs the dot on
+`v_dot4` with the int8 activations, which stay in registers across the rows of a block. The gain is smaller than the
+8B's because more of this model's decode time is outside the matrix-vector work (the Qwen3.5 hybrid layers).
+
+The Q2_0 kernel matches llama.cpp's stock kernel to float rounding (about 1e-7 relative, `GGML_G906_MMVQ_CHECK=1`).
 
 ## Build and run
 The kernels are in the llama.cpp patch: see [../llama.cpp](../llama.cpp) for building, the env switches and
