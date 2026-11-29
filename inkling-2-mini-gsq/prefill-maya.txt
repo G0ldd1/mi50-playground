@@ -1,0 +1,21 @@
+maya-inkling-mini + gfx906 patch, Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf, one MI50 32 GB, 2026-11-29
+env: IK2_KV=fp8 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0 IK2_HOST=pinned IK2_ALLOC=hostalloc IK2_BATCH_PREFILL=1 IK2_FLASH=1
+IK2_G906_PFX=1: GSQ expert types in the grouped prefill GEMM (default); =0: old path (decode_f16 + one GEMM an expert)
+
+4K prompt (--ctx 20000 --tokens @p4096.ids --gen 64)
+PFX=1 prompt: 4096 tokens in 6.27 s (653.3 tok/s) generation: 63 tokens in 0.83 s (76.08 tok/s)
+PFX=1 prompt: 4096 tokens in 6.15 s (666.5 tok/s) generation: 63 tokens in 0.77 s (81.79 tok/s)
+PFX=0 prompt: 4096 tokens in 8.39 s (488.4 tok/s) generation: 63 tokens in 0.77 s (81.64 tok/s)
+(one more PFX=0 run, 201 tok/s, was taken while another job was loading the disk and is left out)
+
+16K prompt (--ctx 20000 --tokens @p16384.ids --gen 32)
+PFX=1 prompt: 16384 tokens in 24.89 s (658.3 tok/s) generation: 31 tokens in 0.40 s (77.57 tok/s)
+PFX=0 prompt: 16384 tokens in 36.64 s (447.2 tok/s) generation: 31 tokens in 0.43 s (71.68 tok/s)
+
+Quality: logits of the first 255 reply tokens after the 4K prompt (IK2_FORCE + IK2_LOGITS_OUT), against a reference
+that feeds the whole prompt one token at a time (decode path only, no prefill kernels). Mean KL / first token KL / top-1:
+GSQ, new GEMM (PFX=1)   0.00033 / 0.0326 / 99.61%
+GSQ, old path (PFX=0)   0.00031 / 0.0330 / 100.00%
+UD,  NVFP4 GEMM         0.00019 / 0.0109 / 100.00%
+UD,  old path           0.00183 / 0.4274 / 100.00%
+Repeat runs of the same build are bit-identical.

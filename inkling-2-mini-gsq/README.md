@@ -16,21 +16,26 @@ Two engines run it here, each with its own patch:
 | | maya, kernels off | **maya, with the patch** | llama.cpp `ec3dac2` | **llama.cpp + patch** |
 |---|---|---|---|---|
 | Decode, one chat | 18.2 tok/s | **84.6 tok/s (4.64x)** | 37.1 tok/s | **44.9 tok/s (1.21x)** |
-| Prefill | 470 tok/s (4K) | 467 tok/s (4K) | 607 tok/s (pp512) | 607 tok/s (pp512) |
+| Prefill | 470 tok/s (4K) | **666 tok/s (4K, 1.42x)** | 607 tok/s (pp512) | 607 tok/s (pp512) |
+| Prefill at 16K | | **658 tok/s** | | |
 | Decode at 16K context | 16.1 tok/s | 70.3 tok/s | 31.2 tok/s | 38.2 tok/s |
 | VRAM, 8K context | | 12.5 GiB | | 14.7 GiB |
 
 - maya "off" is the patched binary with every gfx906 kernel switched off. Stock maya can't load the file, so this is
   the closest thing to a stock baseline. Against the UD-Q4_K_XL file on the same patched build (`bench.sh`, same card,
   same day): 83.7 tok/s decode, 770 tok/s prefill at 4K, 72.8 tok/s at 16K. So GSQ decodes as fast as UD (+1%), and
-  prefill is slower (467 vs 770): see below.
+  prefill is 666 vs 770 (see below).
 - llama.cpp "off" is the patched binary with every gfx906 kernel switched off. It matches an unpatched `ec3dac2` build
   (37.0 tok/s decode, 614 tok/s prefill; `bench-llama.txt`).
-- **Why maya's prefill is slower on this file:** maya's gfx906 prefill kernels (the batched expert kernels and the
-  grouped expert GEMM, see [../inkling-2-mini](../inkling-2-mini#kernels)) are written for the UD file's NVFP4 and
-  Q8_0 experts. The new GSQ kernels in this patch are one-token decode kernels. So in prefill, GSQ's IQ1_S-IQ3_S /
-  IQ4_NL / Q2_0 experts go through maya's generic path, which is why prefill is the same with the kernels on or off
-  (467 vs 470 tok/s). Batched prefill versions of the GSQ expert kernels are the next step.
+- **Prefill (2026-11-29):** maya's grouped expert GEMM for prefill (see [../inkling-2-mini](../inkling-2-mini#kernels))
+  was written for the UD file's NVFP4 and Q8_0 experts, so GSQ's IQ1_S-IQ3_S / IQ4_NL / Q2_0 experts used to go
+  through the generic path (decode each expert to FP16, then one GEMM per expert): 488 tok/s at 4K, 447 at 16K. The
+  GEMM now also takes those 8 types (it decodes each 64-weight step into LDS as FP16, then the same `v_dot2` tiles):
+  666 tok/s at 4K (1.36x), 658 at 16K (1.47x). Decode doesn't change. `IK2_G906_PFX=0` turns it off. It is still
+  below UD's 770 because the IQ decoders cost more per weight than NVFP4 / Q8_0 (`prefill-maya.txt`).
+- Prefill quality: the first reply token after a 4K prompt, and the 255 after it, against a reference that reads the
+  whole prompt one token at a time (no prefill kernels at all): mean KL 0.00033 with the new GEMM, 0.00031 with the
+  old path, top-1 the same. (UD's NVFP4 GEMM on the same test: 0.00019.)
 - llama.cpp's prefill is not touched by its patch (607 tok/s either way).
 
 These are cool-card numbers (`bench.sh` waits for the card to cool below 60 C before each run). On my weakly cooled
@@ -161,7 +166,8 @@ What is left in llama.cpp is many small kernels (about 1,800 launches per token:
 each), which would need graph-level fusion. maya already fuses those, which is most of why it is about twice as fast
 on the same expert kernels.
 
-Switches: maya `IK2_G906Q=0` (expert kernels off), `IK2_REQ8=0` (no dense re-quantization); llama.cpp
+Switches: maya `IK2_G906Q=0` (expert kernels off), `IK2_REQ8=0` (no dense re-quantization), `IK2_G906_PFX=0` (GSQ
+types out of the prefill GEMM); llama.cpp
 `GGML_G906_MOE=0`, `GGML_G906_DMIX=0`, `GGML_G906_QCACHE=0`, `GGML_G906_NORMQ=0`, plus the full patch's switches
 ([../llama.cpp](../llama.cpp#switches)). `bench.sh` in both folders turns all of them off for its "off" runs.
 

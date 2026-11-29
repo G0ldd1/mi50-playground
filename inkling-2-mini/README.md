@@ -86,7 +86,8 @@ the airflow is fixed (a sealed shroud and a stronger blower are next).
 - NVFP4 and Q8_0 experts with int8 dot4 (codes turned into int8 by `v_perm` tables), plus grouped versions for many chats
 - Dense Q8 matrix-vector (the input is quantized once), and batched versions for up to 8 chats
 - Router, loop gate, and fused small kernels (fewer launches)
-- Flash-attention prefill re-tiled for 64 KB LDS, and a grouped expert GEMM for prefill
+- Flash-attention prefill re-tiled for 64 KB LDS, and a grouped expert GEMM for prefill (NVFP4 / Q8_0, and since
+  2026-11-29 the GSQ file's IQ / Q2_0 types)
 - Decode attention (paged global KV and sliding rings, FP8 KV)
 - Attention residual over the past block states (decode): one block per job with everything in registers and DPP
   wave sums. Its knobs (`src/ik2/g906_tuned.h`) were picked by a kernel search against the stock kernel; it is
