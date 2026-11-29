@@ -1,13 +1,23 @@
-<p align="center"><img src="assets/banner-v3.webp" width="100%" alt="GPU die with glowing memory traces"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" width="460" alt="mi50 playground">
+  </picture>
+</p>
 
-# MI50 Playground
+<h3 align="center">Hand-written HIP kernels for the AMD MI50 / MI60 / Radeon VII.</h3>
+<p align="center">Faster local LLMs on gfx906: no matrix cores, so int8 <code>v_dot4</code> and packed FP16 instead.</p>
 
-![gfx906](https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d9381e)
-![ROCm](https://img.shields.io/badge/ROCm-7.14-informational)
-![tested](https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success)
+<p align="center">
+  <a href="#quick-start-llamacpp"><b>Quick start</b></a> · <a href="llama.cpp">llama.cpp patch</a> ·
+  <a href="inkling-2-mini">maya patch</a> · <a href="https://github.com/ggml-org/llama.cpp/pull/33258">Upstream PR</a>
+</p>
 
-Hand-written HIP kernels for the AMD Instinct MI50 / MI60 / Radeon VII (gfx906). This card has no matrix cores, so
-the kernels use int8 `v_dot4` and packed FP16 instead.
+<p align="center">
+  <img alt="gfx906" src="https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d9381e">
+  <img alt="ROCm 7.14" src="https://img.shields.io/badge/ROCm-7.14-informational">
+  <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
+</p>
 
 <img alt="Decode speed on one MI50 32 GB: Inkling 2 Mini 42 to 83 tok/s (1.98x), Inkling 2 Mini GSQ on maya 18.2 (kernels off) to 84.6 (4.64x), Inkling 2 Mini GSQ on llama.cpp 37.1 to 44.9 (1.21x), Bonsai-8B 111.3 to 167.3 (1.50x), Ternary-Bonsai-2-9B 85.5 to 104.1 (1.22x), Ternary-Bonsai-2.5-27B 27.0 to 33.5 (1.24x)" src="assets/hero-v2.png">
 
