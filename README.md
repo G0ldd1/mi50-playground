@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner-v2.webp" width="100%" alt="AMD MI50 GPU with streams of data"></p>
+<p align="center"><img src="assets/banner-v3.webp" width="100%" alt="GPU die with glowing memory traces"></p>
 
 # MI50 Playground
 
