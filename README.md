@@ -19,6 +19,16 @@
   <img alt="tested on MI50 32 GB" src="https://img.shields.io/badge/tested%20on-MI50%2032%20GB-success">
 </p>
 
+> [!NOTE]
+> **What's next: a dedicated gfx906 inference engine.**
+> The kernels here make existing engines (llama.cpp, maya) faster, but they're limited by those engines' weight
+> layouts and launch structure. I'm now building an engine written only for gfx906. It loads the same GGUF files
+> you already use (repacked losslessly at load, no special model files) and checks its output against llama.cpp
+> so the model behaves identically. Qwen comes first.
+>
+> This repo is frozen in the meantime: the patches and numbers below stay valid and I'll fix anything that breaks,
+> but new kernel work goes into the engine. When the engine runs its first model, it'll be linked here.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.png">
