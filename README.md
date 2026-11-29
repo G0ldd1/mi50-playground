@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banner.webp" width="100%" alt="AMD MI50 GPU with streams of data"></p>
+
 # MI50 Playground
 
 ![gfx906](https://img.shields.io/badge/GPU-MI50%20%2F%20MI60%20%2F%20Radeon%20VII-d9381e)
