@@ -4,6 +4,10 @@
 at commit `27daec5e608aa59dab45184e82a1f0611ea7c1aa`. All of the code is under `#if defined(STRATA_USE_HIP)`, so CUDA
 builds don't change.
 
+The patch also runs the smaller GSQ-RCO IQ3_S file (11.4 GB, 84.6 tok/s): see [../inkling-2-mini-gsq](../inkling-2-mini-gsq).
+This file was re-checked with that patch (2026-11-29, `bench-mi50-recheck-2026-11-29.txt`): 83.7 tok/s decode, so
+adding GSQ support didn't slow UD down.
+
 ## Results (one MI50 32 GB, UD-Q4_K_XL)
 | | Stock HIP port | With the patch |
 |---|---|---|

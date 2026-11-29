@@ -1,0 +1,5 @@
+model Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf, prompt 59 tokens, 256 generated, 3 runs each
+run 1: kernels off 18.23 tok/s, on 84.52 tok/s
+run 2: kernels off 18.21 tok/s, on 84.58 tok/s
+run 3: kernels off 18.22 tok/s, on 84.57 tok/s
+median: kernels off 18.2 tok/s, on 84.6 tok/s, 4.64x

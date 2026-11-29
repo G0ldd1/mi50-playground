@@ -1,0 +1,29 @@
+maya: 4K-token prompt (prefill) and 16K-token prompt + 128 generated (decode), 2 runs; UD file for comparison
+gsq-off prefill4k: prompt: 4096 tokens in 8.45 s (484.7 tok/s)
+gsq-off decode16k: generation: 127 tokens in 7.70 s (16.49 tok/s)
+gsq-on prefill4k: prompt: 4096 tokens in 8.75 s (468.3 tok/s)
+gsq-on decode16k: generation: 127 tokens in 1.80 s (70.68 tok/s)
+ud-on prefill4k: prompt: 4096 tokens in 5.38 s (761.0 tok/s)
+ud-on decode16k: generation: 127 tokens in 1.74 s (73.08 tok/s)
+gsq-off prefill4k: prompt: 4096 tokens in 9.02 s (453.9 tok/s)
+gsq-off decode16k: generation: 127 tokens in 8.08 s (15.72 tok/s)
+gsq-on prefill4k: prompt: 4096 tokens in 8.78 s (466.5 tok/s)
+gsq-on decode16k: generation: 127 tokens in 1.81 s (69.99 tok/s)
+ud-on prefill4k: prompt: 4096 tokens in 5.26 s (778.0 tok/s)
+ud-on decode16k: generation: 127 tokens in 1.75 s (72.55 tok/s)
+
+llama.cpp: llama-bench -p 0 -n 128 -d 0,4096,16384,32768
+--- off
+| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |           tg128 |         37.10 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         35.25 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         31.22 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         29.02 ± 0.00 |
+--- on
+| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |           tg128 |         44.67 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |   tg128 @ d4096 |         42.30 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |  tg128 @ d16384 |         38.18 ± 0.00 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |  tg128 @ d32768 |         34.58 ± 0.00 |

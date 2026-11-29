@@ -1,0 +1,15 @@
+model Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf, pp512 and tg128, 3 runs each, flash attention on, all layers on the GPU
+pp run 1: kernels off 605.51 tok/s, on 606.02 tok/s
+pp run 2: kernels off 608.70 tok/s, on 608.89 tok/s
+pp run 3: kernels off 606.75 tok/s, on 607.01 tok/s
+median pp: kernels off 606.8 tok/s, on 607.0 tok/s, 1.00x
+tg run 1: kernels off 37.08 tok/s, on 44.61 tok/s
+tg run 2: kernels off 37.09 tok/s, on 44.87 tok/s
+tg run 3: kernels off 37.04 tok/s, on 44.92 tok/s
+median tg: kernels off 37.1 tok/s, on 44.9 tok/s, 1.21x
+
+unpatched llama.cpp ec3dac2 (llama-bench -p 512 -n 128 -r 3):
+| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |           pp512 |        613.93 ± 6.28 |
+| inkling2_loop ?B IQ3_S - 3.4375 bpw |  10.63 GiB |    26.07 B | ROCm       |  99 |   1 |           tg128 |         37.01 ± 0.00 |

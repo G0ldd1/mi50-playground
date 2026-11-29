@@ -1,0 +1,8 @@
+ref: generation: 1535 tokens in 87.64 s (17.52 tok/s); cache 588029 hits, 1411 misses in it
+fast: generation: 1535 tokens in 20.26 s (75.75 tok/s); cache 0 hits, 0 misses in it
+fast-again: generation: 1535 tokens in 19.86 s (77.31 tok/s); cache 0 hits, 0 misses in it
+fast vs reference:
+positions 1535  KLD mean 0.013543  median 0.001881  p99 0.184308  max 0.690575  same-top1 97.20%
+PPL ref 1.7379  test 1.7264  (ratio 0.99334)
+fast vs fast (same build, must be 0):
+positions 1535  KLD mean 0.000000  median 0.000000  p99 0.000000  max 0.000000  same-top1 100.00%

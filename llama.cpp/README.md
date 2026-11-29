@@ -12,6 +12,7 @@ runs on GCN cards (MI50 / MI60 / Radeon VII); CUDA and other HIP builds don't ch
 | [Bonsai-8B](../bonsai-8b) | Q1_0 (1-bit) | 111.3 tok/s | **167.3 tok/s (1.50x)**, upstream PR on master |
 | [Ternary-Bonsai-2-9B](../ternary-bonsai-2-9b) | Q2_0 (ternary) | 85.5 tok/s | **104.1 tok/s (1.22x)**, upstream PR on master |
 | [Ternary-Bonsai-2.5-27B](../ternary-bonsai-2.5-27b) | Q2_0 (ternary) | 27.0 tok/s | **33.5 tok/s (1.24x)**, full patch |
+| [Inkling 2 Mini GSQ-RCO](../inkling-2-mini-gsq) | GSQ-RCO IQ3_S (IQ1_S-IQ4_NL) | 37.1 tok/s | **44.9 tok/s (1.21x)**, [`ec3dac2` patch](#inkling-2-mini-gsq-ec3dac2) |
 
 ## Upstream: current llama.cpp master
 The Q1_0 / Q2_0 kernels are submitted upstream as [ggml-org/llama.cpp#33258](https://github.com/ggml-org/llama.cpp/pull/33258).
@@ -42,6 +43,25 @@ its own base commit:
 One MI50 32 GB, flash attention on, all layers on the GPU. "Stock" is an unpatched build of the same commit (the 27B
 row: `bench.sh`, kernels off vs on in the same binary, at a 190 W power cap).
 
+## Inkling 2 Mini GSQ (`ec3dac2`)
+`gfx906-kernels-ec3dac2.patch` is the full patch moved to `ec3dac2` (2026-11-28), the first llama.cpp that runs Inkling
+2 Mini's looped layers, plus two kernels for that model. One handles the routed experts of one token (`MUL_MAT_ID`, new
+file `g906-moe.cuh`, all of IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_NL / Q2_0); the other is a wider
+`depth_mix`. The patch also carries two decode additions that the `b54752d` patch doesn't have yet: the q8_1 copy of
+an activation is reused by every matrix that reads it (`QCACHE`), and RMS-norm writes that copy directly (`NORMQ`).
+
+| Model | Quant | Decode, kernels off (= `ec3dac2`) | With the patch | Prefill (pp512) |
+|---|---|---|---|---|
+| [Inkling 2 Mini GSQ-RCO](../inkling-2-mini-gsq) | GSQ-RCO IQ3_S | 37.1 tok/s | **44.9 tok/s (1.21x)** | 607 -> 607 (same) |
+
+Decode KL divergence against unpatched `ec3dac2` is 0.0097. That is at stock llama.cpp's own prefill-vs-decode
+difference (0.0102); see [../inkling-2-mini-gsq](../inkling-2-mini-gsq#quality-kl-divergence). Sustained on a poorly
+cooled card: 40.5 tok/s.
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp && git checkout ec3dac2
+git apply /path/to/gfx906-kernels-ec3dac2.patch && ./build-gfx906.sh
+```
+
 ## Kernels
 - One matrix-vector kernel for the K-quants and IQ quants: lanes own fixed 32-weight chunks and keep their activations in
   registers across several rows, and a block's scales are loaded once and shared with `__shfl`. Covers Q1_0, Q2_0, Q2_K,
@@ -63,6 +83,10 @@ prints the worst difference per shape.
 | `GGML_G906_Q2K_MMQ=1` | dense Q2_K prefill back on llama.cpp's MMQ kernel instead of hipBLAS |
 | `GGML_G906_MX=0` | the MXFP4 / Q8_0 kernel off |
 | `GGML_G906_MMVQ_CHECK=1` | run the stock kernel too and print the difference |
+| `GGML_G906_MOE=0` | (`ec3dac2` patch) the one-token MoE expert kernel off |
+| `GGML_G906_DMIX=0` | (`ec3dac2` patch) the wide `depth_mix` off |
+| `GGML_G906_QCACHE=0` | (`ec3dac2` patch) no reuse of the q8_1 activation copy |
+| `GGML_G906_NORMQ=0` | (`ec3dac2` patch) RMS-norm doesn't write the q8_1 copy |
 
 ## Use
 ```bash

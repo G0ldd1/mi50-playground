@@ -1,0 +1,11 @@
+model Inkling-2-Mini-UD-Q4_K_XL.gguf, prompt 59 tokens, 256 generated, 3 runs each
+run 1: kernels off 38.79 tok/s, on 82.89 tok/s
+run 2: kernels off 38.80 tok/s, on 83.68 tok/s
+run 3: kernels off 38.81 tok/s, on 83.74 tok/s
+median: kernels off 38.8 tok/s, on 83.7 tok/s, 2.16x
+UD IK2_REQ8=1: generation: 255 tokens in 3.04 s (83.77 tok/s)
+UD IK2_REQ8=0: generation: 255 tokens in 3.05 s (83.66 tok/s)
+UD IK2_REQ8=1: generation: 255 tokens in 3.04 s (83.79 tok/s)
+UD IK2_REQ8=0: generation: 255 tokens in 3.04 s (83.79 tok/s)
+UD IK2_REQ8=1: generation: 255 tokens in 3.04 s (83.80 tok/s)
+UD IK2_REQ8=0: generation: 255 tokens in 3.04 s (83.77 tok/s)
