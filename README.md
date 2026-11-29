@@ -7,7 +7,7 @@
 Hand-written HIP kernels for the AMD Instinct MI50 / MI60 / Radeon VII (gfx906). This card has no matrix cores, so
 the kernels use int8 `v_dot4` and packed FP16 instead.
 
-<img alt="Decode speed on one MI50 32 GB: Inkling 2 Mini 42 to 83 tok/s (1.98x), Bonsai-8B 111.3 to 167.3 (1.50x), Ternary-Bonsai-2-9B 85.5 to 104.1 (1.22x), Ternary-Bonsai-2.5-27B 27.0 to 33.5 (1.24x)" src="assets/hero.png">
+<img alt="Decode speed on one MI50 32 GB: Inkling 2 Mini 42 to 83 tok/s (1.98x), Inkling 2 Mini GSQ on maya 18.2 (kernels off) to 84.6 (4.64x), Inkling 2 Mini GSQ on llama.cpp 37.1 to 44.9 (1.21x), Bonsai-8B 111.3 to 167.3 (1.50x), Ternary-Bonsai-2-9B 85.5 to 104.1 (1.22x), Ternary-Bonsai-2.5-27B 27.0 to 33.5 (1.24x)" src="assets/hero.png">
 
 | Model | Engine | Decode, 1 chat (stock -> ours) | Several chats at once |
 |---|---|---|---|

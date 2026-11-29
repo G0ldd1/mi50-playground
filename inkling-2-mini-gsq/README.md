@@ -16,7 +16,7 @@ Two engines run it here, each with its own patch:
 | | maya, kernels off | **maya, with the patch** | llama.cpp `ec3dac2` | **llama.cpp + patch** |
 |---|---|---|---|---|
 | Decode, one chat | 18.2 tok/s | **84.6 tok/s (4.64x)** | 37.1 tok/s | **44.9 tok/s (1.21x)** |
-| Prefill | 470 tok/s (4K) | **666 tok/s (4K, 1.42x)** | 607 tok/s (pp512) | 607 tok/s (pp512) |
+| Prefill | 470 tok/s (4K) | **666 tok/s (4K)** | 607 tok/s (pp512) | 607 tok/s (pp512) |
 | Prefill at 16K | | **658 tok/s** | | |
 | Decode at 16K context | 16.1 tok/s | 70.3 tok/s | 31.2 tok/s | 38.2 tok/s |
 | VRAM, 8K context | | 12.5 GiB | | 14.7 GiB |
@@ -35,7 +35,7 @@ Two engines run it here, each with its own patch:
   below UD's 770 because the IQ decoders cost more per weight than NVFP4 / Q8_0 (`prefill-maya.txt`).
 - Prefill quality: the first reply token after a 4K prompt, and the 255 after it, against a reference that reads the
   whole prompt one token at a time (no prefill kernels at all): mean KL 0.00033 with the new GEMM, 0.00031 with the
-  old path, top-1 the same. (UD's NVFP4 GEMM on the same test: 0.00019.)
+  old path; top-1 agreement 99.6% vs 100%. (UD's NVFP4 GEMM on the same test: 0.00019.)
 - llama.cpp's prefill is not touched by its patch (607 tok/s either way).
 
 These are cool-card numbers (`bench.sh` waits for the card to cool below 60 C before each run). On my weakly cooled
