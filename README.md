@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/banner.webp" width="100%" alt="AMD MI50 GPU with streams of data"></p>
+<p align="center"><img src="assets/banner-v2.webp" width="100%" alt="AMD MI50 GPU with streams of data"></p>
 
 # MI50 Playground
 
