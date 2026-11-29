@@ -23,10 +23,15 @@ Two engines run it here, each with its own patch:
 - maya "off" is the patched binary with every gfx906 kernel switched off. Stock maya can't load the file, so this is
   the closest thing to a stock baseline. Against the UD-Q4_K_XL file on the same patched build (`bench.sh`, same card,
   same day): 83.7 tok/s decode, 770 tok/s prefill at 4K, 72.8 tok/s at 16K. So GSQ decodes as fast as UD (+1%), and
-  prefill is slower (467 vs 770). The prefill kernels are UD's and don't have GSQ's IQ expert types yet.
+  prefill is slower (467 vs 770): see below.
 - llama.cpp "off" is the patched binary with every gfx906 kernel switched off. It matches an unpatched `ec3dac2` build
   (37.0 tok/s decode, 614 tok/s prefill; `bench-llama.txt`).
-- Prefill is not touched by either patch here.
+- **Why maya's prefill is slower on this file:** maya's gfx906 prefill kernels (the batched expert kernels and the
+  grouped expert GEMM, see [../inkling-2-mini](../inkling-2-mini#kernels)) are written for the UD file's NVFP4 and
+  Q8_0 experts. The new GSQ kernels in this patch are one-token decode kernels. So in prefill, GSQ's IQ1_S-IQ3_S /
+  IQ4_NL / Q2_0 experts go through maya's generic path, which is why prefill is the same with the kernels on or off
+  (467 vs 470 tok/s). Batched prefill versions of the GSQ expert kernels are the next step.
+- llama.cpp's prefill is not touched by its patch (607 tok/s either way).
 
 These are cool-card numbers (`bench.sh` waits for the card to cool below 60 C before each run). On my weakly cooled
 card, sustained work runs at about 69 tok/s on maya and 40.5 on llama.cpp: see
