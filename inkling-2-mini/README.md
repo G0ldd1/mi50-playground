@@ -100,7 +100,8 @@ Every kernel has an environment switch that turns it off: `IK2_G906=0` turns off
 ## Use
 ```bash
 git clone https://github.com/alesha-pro/maya-inkling-mini && cd maya-inkling-mini
-git checkout 27daec5e608aa59dab45184e82a1f0611ea7c1aa
+git fetch origin 27daec5e608aa59dab45184e82a1f0611ea7c1aa   # upstream rewrote main: fetch the commit by its id
+git checkout --detach 27daec5e608aa59dab45184e82a1f0611ea7c1aa
 git apply /path/to/gfx906-kernels.patch
 ```
 Build with ROCm (for example in the `mixa3607/rocm-gfx906` image):
@@ -113,3 +114,7 @@ ninja -C build-906 maya-ik2
 Run with `IK2_KV=fp8 IK2_BATCH_PREFILL=1 IK2_FLASH=1 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0`. `IK2_ATTN_MMA=0` and `IK2_EXPERT_MMA=0` are required: without them most of the gfx906 kernels are skipped and decode is about half speed (41.7 vs 81.8 tok/s), so put them in your server config's `env` too. The MTP / DSpark drafter (`--draft models/mtp.safetensors`; the `dspark-*.gguf` file is for llama.cpp and won't load) is break-even on the MI50, so I leave it off. The model is the old-layout
 GGUF (`unsloth/Inkling-2-Mini-GGUF`, folder `Old_Support/`). On 32 GB, `--max-context` up to 786432 fits with
 `--parallel 8`; above that the experts move to host RAM and speed drops by about 4x.
+
+**Images:** build `maya-vision` (CPU encoder) as in maya's guide against llama.cpp `b12590`, and use the
+`mmproj-BF16.gguf` from `unsloth/Inkling-2-Mini-GGUF`. For the GSQ files see
+[../inkling-2-mini-gsq](../inkling-2-mini-gsq#images): `b12590` can't open them.

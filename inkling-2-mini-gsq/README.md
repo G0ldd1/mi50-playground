@@ -189,6 +189,21 @@ git apply ../mi50-playground/llama.cpp/gfx906-kernels-ec3dac2.patch
 ```
 In a ROCm container, pass a wrapper script as the binary that forwards the `IK2_*` / `GGML_G906_*` environment.
 
+### Images
+
+`maya-vision` opens the text model's vocabulary, and llama.cpp `b12590` (the version maya's guide builds it with)
+doesn't know the GSQ layout (`inkling2_loop`): the server stops with `ERR cannot open the text model`. Build it against
+a llama.cpp that does, e.g. `ec3dac2`, and use the GSQ file as the vision `"model"` too:
+```bash
+git clone https://github.com/ggml-org/llama.cpp third_party/llama.cpp-ec3dac2
+git -C third_party/llama.cpp-ec3dac2 checkout ec3dac2
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=third_party/llama.cpp-ec3dac2
+cmake --build build-vision -j 24 --target maya-vision
+```
+Tested on the MI50 through `serve/server.py` with the IQ3_S file and `mmproj-BF16.gguf` from `unsloth/Inkling-2-Mini-GGUF`.
+Or keep a `b12590` build and point only the vision `"model"` at the UD-Q4_K_XL file: only its tokenizer is read, which
+is the same in both files (the image embeddings come out byte-identical).
+
 ## Test system
 Same machine as [../inkling-2-mini](../inkling-2-mini#test-system): one Radeon Instinct MI50 32 GB (gfx906, HBM2,
 passive with a weak blower, `pci=realloc`, watchdog-managed power cap up to 190 W), Threadripper 2950X, 128 GB
