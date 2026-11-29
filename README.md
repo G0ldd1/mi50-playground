@@ -26,6 +26,8 @@
   </picture>
 </p>
 
+<div align="center">
+
 | Model | Engine | Decode, 1 chat | Many chats |
 |---|---|---|---|
 | [Inkling 2 Mini](inkling-2-mini) | [maya](https://github.com/alesha-pro/maya-inkling-mini) | 42 → 83 tok/s (1.98×) | 8 chats: 28 → ~200 tok/s |
@@ -34,6 +36,8 @@
 | [Bonsai-8B](bonsai-8b) | [llama.cpp](llama.cpp) | 111 → 167 tok/s (1.50×) | 2 chats: 1.16× |
 | [Ternary-Bonsai-2-9B](ternary-bonsai-2-9b) | [llama.cpp](llama.cpp) | 86 → 104 tok/s (1.22×) | 2 chats: 1.07× |
 | [Ternary-Bonsai-2.5-27B](ternary-bonsai-2.5-27b) | [llama.cpp](llama.cpp) | 27.0 → 33.5 tok/s (1.24×) | same as stock |
+
+</div>
 
 Stock → with the kernels, one MI50 32 GB. maya is [maya-inkling-mini](https://github.com/alesha-pro/maya-inkling-mini);
 Inkling 2 Mini GSQ is the GSQ-RCO IQ3_S file, and on llama.cpp it uses `ec3dac2`. On llama.cpp, 4+ chats run at stock
