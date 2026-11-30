@@ -29,6 +29,8 @@
 >
 > This repo is frozen in the meantime: the patches and numbers below stay valid and I'll fix anything that breaks,
 > but new kernel work goes into the engine. When the engine runs its first model, it'll be linked here.
+>
+> **Follow progress:** the [Ruby progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3). Hit **Subscribe** there to get updates.
 
 <p align="center">
   <picture>
