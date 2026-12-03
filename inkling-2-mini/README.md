@@ -37,6 +37,23 @@ The model's weights alone are about 17.6 GB, so the full model in VRAM needs a 3
 16 GB card, the kernels still run (same gfx906 chip), but the engine keeps the experts in system RAM, and decode drops
 to about 22 tok/s. A smaller context doesn't help, because the weights don't fit on their own. Not tested on a 16 GB card.
 
+## Host RAM
+Fixed on 2026-12-03 ([issue #4](https://github.com/G0ldd1/mi50-playground/issues/4)): while loading, ROCm locked the
+whole mapped GGUF in host memory (15.8 GB for UD-Q4_K_XL). On a PC with 16 GB of RAM that is past amdgpu's limit:
+dmesg shows `SVM mapping failed, exceeds resident system memory limit` and the first request hangs. The patch now
+copies the weights to the GPU through two small pinned buffers, and the load locks about 0.3 GB. Generated tokens are
+identical and decode speed is unchanged. Measured with the driver's own counter (`/sys/kernel/debug/kfd/mem_limit`) on
+my 128 GB machine, not yet on a 16 GB PC.
+
+- A 32 GB card in a 16 GB PC should now work. The first load reads the 17.6 GB file from disk, so it takes longer
+  than the ones after it.
+- If the experts don't fit in VRAM and are bigger than 3/4 of the host's RAM, they're read from the mapped file
+  instead of pinned copies.
+- `IK2_BOUNCE=0` brings back the old direct copies.
+
+If you used the patch before 2026-12-03, re-download `gfx906-kernels.patch`, apply it to a fresh checkout of the
+commit below and rebuild.
+
 ## Proving the decode speed
 `bench.sh` runs the same binary, model and prompt with every gfx906 kernel switched off and then on, alternating,
 and waits for the card to cool below 60 C before each run. Each run is one short reply (a 59-token prompt, 256

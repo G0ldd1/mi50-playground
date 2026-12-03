@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index a3ed1c6..a399c95 100644
+index a3ed1c61..a399c958 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -951,9 +951,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
@@ -16,7 +16,7 @@ index a3ed1c6..a399c95 100644
      # (a GGUF's weights - tools/mm3/pack_gguf.py, MiniMax's Maya quants: maya-ds4's ggml block-type kernels, src/ds4/ds4_iq,
 diff --git a/src/ik2/g906_attn_res.cuh b/src/ik2/g906_attn_res.cuh
 new file mode 100644
-index 0000000..e011bdf
+index 00000000..e011bdf3
 --- /dev/null
 +++ b/src/ik2/g906_attn_res.cuh
 @@ -0,0 +1,231 @@
@@ -253,7 +253,7 @@ index 0000000..e011bdf
 +}   // namespace g906ar
 diff --git a/src/ik2/g906_tuned.h b/src/ik2/g906_tuned.h
 new file mode 100644
-index 0000000..f812048
+index 00000000..f812048b
 --- /dev/null
 +++ b/src/ik2/g906_tuned.h
 @@ -0,0 +1,11 @@
@@ -269,7 +269,7 @@ index 0000000..f812048
 +#define G906AR_LB 320
 +// kl:end attn_res
 diff --git a/src/ik2/ik2_draft.cu b/src/ik2/ik2_draft.cu
-index 7da9fde..b8e68d2 100644
+index 7da9fdea..b8e68d29 100644
 --- a/src/ik2/ik2_draft.cu
 +++ b/src/ik2/ik2_draft.cu
 @@ -251,12 +251,18 @@ float* up32(Drafter* d, const std::vector<uint16_t>& v) {
@@ -293,7 +293,7 @@ index 7da9fde..b8e68d2 100644
         "gemm_h");
 diff --git a/src/ik2/ik2_g906q.cuh b/src/ik2/ik2_g906q.cuh
 new file mode 100644
-index 0000000..0148f34
+index 00000000..0148f34b
 --- /dev/null
 +++ b/src/ik2/ik2_g906q.cuh
 @@ -0,0 +1,1123 @@
@@ -1422,7 +1422,7 @@ index 0000000..0148f34
 +} // namespace g906q
 diff --git a/src/ik2/ik2_iq_tables2.h b/src/ik2/ik2_iq_tables2.h
 new file mode 100644
-index 0000000..544a740
+index 00000000..544a7408
 --- /dev/null
 +++ b/src/ik2/ik2_iq_tables2.h
 @@ -0,0 +1,821 @@
@@ -2248,7 +2248,7 @@ index 0000000..544a740
 +    0x20222020, 0x20222022, 0x20222220, 0x20222222, 0x21212021, 0x21212120, 0x21212122, 0x22202020, \
 +    0x22202022, 0x22202220, 0x22202222, 0x22212121, 0x22222020, 0x22222022, 0x22222220, 0x22222222
 diff --git a/src/ik2/ik2_kernels.cu b/src/ik2/ik2_kernels.cu
-index 07f9f3e..49b9c0e 100644
+index 07f9f3ea..49b9c0ec 100644
 --- a/src/ik2/ik2_kernels.cu
 +++ b/src/ik2/ik2_kernels.cu
 @@ -1,6 +1,9 @@
@@ -8051,7 +8051,7 @@ index 07f9f3e..49b9c0e 100644
 +
  }  // namespace ik2::k
 diff --git a/src/ik2/ik2_kernels.cuh b/src/ik2/ik2_kernels.cuh
-index 6ea1339..494b365 100644
+index 6ea13391..494b365d 100644
 --- a/src/ik2/ik2_kernels.cuh
 +++ b/src/ik2/ik2_kernels.cuh
 @@ -414,6 +414,9 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
@@ -8145,10 +8145,70 @@ index 6ea1339..494b365 100644
 +#endif
  }  // namespace ik2::k
 diff --git a/src/ik2/ik2_main.cu b/src/ik2/ik2_main.cu
-index 3a4a9f0..756a089 100644
+index 3a4a9f0f..ef8292f0 100644
 --- a/src/ik2/ik2_main.cu
 +++ b/src/ik2/ik2_main.cu
-@@ -480,6 +480,35 @@ template <class T> T* kv_alloc(size_t n, bool sliding) {
+@@ -425,6 +425,59 @@ void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y
+ uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
+ size_t g_stage_bytes = 0;
+ 
++// Copies to the GPU from pageable host memory (the mapped GGUF, std::vectors) go through two pinned 64 MiB buffers.
++// Left to itself, ROCm locks the source pages of each such copy (and keeps them locked), so loading a model bigger
++// than a third or so of the host's RAM passes amdgpu's system memory limit (dmesg: "SVM mapping failed, exceeds
++// resident system memory limit") and the load hangs: mi50-playground issue #4, an MI50 32 GB in a 16 GB PC.
++// IK2_BOUNCE=0: the direct copies.
++bool g_host_pageable = false;   // the experts' host copies are pageable (where the files are mapped)
++struct Bounce {
++    static constexpr size_t kBytes = (size_t) 64 << 20;
++    std::mutex mu;
++    uint8_t* h[2] = {nullptr, nullptr};
++    cudaEvent_t ev[2]{};
++    bool used[2] = {false, false};
++    int next = 0, on = -1;
++} g_bounce;
++bool bounce_on() {
++    if (g_bounce.on < 0) {
++        const char* e = getenv("IK2_BOUNCE");
++        g_bounce.on = !(e && !std::atoi(e));
++    }
++    return g_bounce.on != 0;
++}
++// dst (device) <- src (pageable host), n bytes, in order on st; sync: return once the bytes are on the device
++void h2d(void* dst, const void* src, size_t n, cudaStream_t st = nullptr, bool sync = true) {
++    if (!bounce_on()) {
++        if (sync) CU(cudaMemcpy(dst, src, n, cudaMemcpyHostToDevice));
++        else CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st));
++        return;
++    }
++    std::lock_guard<std::mutex> lk(g_bounce.mu);
++    if (!g_bounce.h[0])
++        for (int i = 0; i < 2; ++i) {
++            CU(cudaHostAlloc(&g_bounce.h[i], Bounce::kBytes, cudaHostAllocPortable));
++            CU(cudaEventCreateWithFlags(&g_bounce.ev[i], cudaEventDisableTiming));
++        }
++    int last = -1;
++    for (size_t off = 0; off < n; off += Bounce::kBytes) {
++        const size_t b = std::min(Bounce::kBytes, n - off);
++        const int i = g_bounce.next;
++        g_bounce.next ^= 1;
++        if (g_bounce.used[i]) CU(cudaEventSynchronize(g_bounce.ev[i]));   // (its last copy has left it)
++        std::memcpy(g_bounce.h[i], (const uint8_t*) src + off, b);
++        CU(cudaMemcpyAsync((uint8_t*) dst + off, g_bounce.h[i], b, cudaMemcpyHostToDevice, st));
++        CU(cudaEventRecord(g_bounce.ev[i], st));
++        g_bounce.used[i] = true, last = i;
++    }
++    if (sync && last >= 0) CU(cudaEventSynchronize(g_bounce.ev[last]));
++}
++// an expert's bytes from its host copy: straight from pinned memory, through the bounce buffers from pageable
++void h2d_expert(void* dst, const void* src, size_t n, cudaStream_t st) {
++    if (g_host_pageable) h2d(dst, src, n, st, false);
++    else CU(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st));
++}
++
+ bool g_dense_q8 = false;
+ // IK2_DENSE_MV=1: keep a layer's dense matrices as planar Q8_0 (int8 values + FP16 block scales) *as well as* the
+ // FP16 copy, and take a token's product over the planar form (k::mv_q8p, a warp a row) instead of a hipBLAS f16
+@@ -480,6 +533,35 @@ template <class T> T* kv_alloc(size_t n, bool sliding) {
  }
  // Q8_0 blocks (2 bytes of FP16 scale, 32 int8 values) taken apart into m.q8 / m.q8d on the device; false if the
  // matrix cannot be kept so (another type, or K not a multiple of 128)
@@ -8184,7 +8244,18 @@ index 3a4a9f0..756a089 100644
  bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::vector<size_t>& part_values) {
      if (m.type != k::kQ8_0 || m.K % 128) return false;
      size_t n = 0;
-@@ -520,6 +549,12 @@ Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
+@@ -496,8 +578,8 @@ bool upload_planar(Mat& m, const std::vector<const uint8_t*>& parts, const std::
+     }
+     m.q8 = dalloc<int8_t>(n);
+     m.q8d = dalloc<uint16_t>(n / 32);
+-    CU(cudaMemcpy(m.q8, q.data(), n, cudaMemcpyHostToDevice));
+-    CU(cudaMemcpy(m.q8d, d.data(), n / 32 * 2, cudaMemcpyHostToDevice));
++    h2d(m.q8, q.data(), n);
++    h2d(m.q8d, d.data(), n / 32 * 2);
+     return true;
+ }
+ 
+@@ -520,17 +602,23 @@ Mat load_mat(const Shards& S, const std::string& n, int N, int Kd) {
      Mat m;
      m.type = (int) t->type, m.N = N, m.K = Kd;
      const size_t nb = tensor_bytes(*t);
@@ -8197,7 +8268,35 @@ index 3a4a9f0..756a089 100644
      if (g_dense_q8) {
          if (upload_planar(m, {S.data(n)}, {(size_t) N * Kd})) return m;
          m.raw = dalloc<uint8_t>(nb);
-@@ -638,6 +673,33 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
+-        CU(cudaMemcpy(m.raw, S.data(n), nb, cudaMemcpyHostToDevice));
++        h2d(m.raw, S.data(n), nb);
+         return m;
+     }
+     if (nb > g_stage_bytes) {
+         if (g_stage) cudaFree(g_stage);
+         g_stage = dalloc<uint8_t>(g_stage_bytes = nb);
+     }
+-    CU(cudaMemcpy(g_stage, S.data(n), nb, cudaMemcpyHostToDevice));
++    h2d(g_stage, S.data(n), nb);
+     m.f16 = dalloc<uint16_t>((size_t) N * Kd);
+     k::decode_f16(m.type, g_stage, (size_t) N * Kd, m.f16, g_s);
+     CU(cudaStreamSynchronize(g_s));
+@@ -623,12 +711,12 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
+                 die(pt.name + ": type " + t->type_name() + " not read here");
+             const size_t nb = tensor_bytes(*t);
+             ensure_stage(nb);
+-            CU(cudaMemcpy(g_stage, S.data(pt.name), nb, cudaMemcpyHostToDevice));
++            h2d(g_stage, S.data(pt.name), nb);
+             k::decode_f16((int) t->type, g_stage, (size_t) pt.N * Kd, m.f16 + (size_t) row * Kd, g_s);
+         } else {
+             const size_t nb = pt.f32.size() * 4;
+             ensure_stage(nb);
+-            CU(cudaMemcpy(g_stage, pt.f32.data(), nb, cudaMemcpyHostToDevice));
++            h2d(g_stage, pt.f32.data(), nb);
+             k::to_f16((const float*) g_stage, pt.f32.size(), m.f16 + (size_t) row * Kd, g_s);
+         }
+         row += pt.N;
+@@ -638,6 +726,33 @@ Mat load_fused_f16(const Shards& S, const std::vector<MatPart>& parts, int Kd) {
  }
  
  bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int Kd, Mat& out) {
@@ -8231,7 +8330,64 @@ index 3a4a9f0..756a089 100644
      int ty = -1, N_tot = 0;
      size_t nb_tot = 0;
      for (const auto& pt : parts) {
-@@ -2010,15 +2072,32 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
+@@ -666,7 +781,7 @@ bool try_load_fused_raw(const Shards& S, const std::vector<MatPart>& parts, int
+     size_t off = 0;
+     for (const auto& pt : parts) {
+         const size_t nb = tensor_bytes(*S.info(pt.name));
+-        CU(cudaMemcpy(out.raw + off, S.data(pt.name), nb, cudaMemcpyHostToDevice));
++        h2d(out.raw + off, S.data(pt.name), nb);
+         off += nb;
+     }
+     return true;
+@@ -745,13 +860,13 @@ std::vector<float> host_f32(const Shards& S, const std::string& n, size_t expect
+ }
+ float* dev_f32(const std::vector<float>& v) {
+     float* p = dalloc<float>(v.size());
+-    CU(cudaMemcpy(p, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
++    h2d(p, v.data(), v.size() * 4);
+     return p;
+ }
+ uint16_t* dev_f16(const std::vector<float>& v) {
+     const size_t nb = v.size() * 4;
+     ensure_stage(nb);
+-    CU(cudaMemcpy(g_stage, v.data(), nb, cudaMemcpyHostToDevice));
++    h2d(g_stage, v.data(), nb);
+     uint16_t* p = dalloc<uint16_t>(v.size());
+     k::to_f16((const float*) g_stage, v.size(), p, g_s);
+     CU(cudaStreamSynchronize(g_s));
+@@ -768,7 +883,7 @@ uint16_t* exact_bf16(const std::vector<float>& values) {
+         bits[i] = word >> 16;
+     }
+     uint16_t* device = dalloc<uint16_t>(bits.size());
+-    CU(cudaMemcpy(device, bits.data(), bits.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
++    h2d(device, bits.data(), bits.size() * sizeof(uint16_t));
+     return device;
+ }
+ 
+@@ -1228,19 +1343,19 @@ struct ExpertCache {
+             for (int r = 0; r < 3; ++r) {
+                 size_t o, b;
+                 tp_part(Ly, tp, r, o, b);
+-                CU(cudaMemcpyAsync(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r] + o, b, cudaMemcpyHostToDevice, st));
++                h2d_expert(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r] + o, b, st);
+                 off += b, bytes_up += b;
+             }
+             return;
+         }
+         if (Ly.host_contig) {
+-            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes, cudaMemcpyHostToDevice, st));
++            h2d_expert(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes, st);
+             bytes_up += Ly.slot_bytes;
+             return;
+         }
+         size_t off = 0;
+         for (int r = 0; r < 3; ++r) {
+-            CU(cudaMemcpyAsync(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r], cudaMemcpyHostToDevice, st));
++            h2d_expert(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r], st);
+             off += Ly.eb[r];
+             bytes_up += Ly.eb[r];
+         }
+@@ -2010,15 +2125,32 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
              uint16_t* sorted_input = (uint16_t*)X.lg;
              float* sorted_out = (float*)(sorted_input + (size_t)S * std::max(C, F));
              gather_f16_16_kernel<<<S, 256, 0, g_s>>>(xin, X.gidx, S, C, sorted_input);
@@ -8272,7 +8428,7 @@ index 3a4a9f0..756a089 100644
              combine_prefill_groups<<<T, 256, 0, g_s>>>(sorted_out, X.inv, X.wtr, C, c.K, X.tmp);
              X.pf_layers[l % Work::kPfRing] = -1;
              return;
-@@ -2663,6 +2742,8 @@ struct BlockBufs {
+@@ -2663,6 +2795,8 @@ struct BlockBufs {
      int* slot_ids_d = nullptr;   // device [kMaxParallel]: slot ids for fast_slots
      float* logits_h = nullptr;   // pinned [kBlockMax][n_vocab] (kLogits)
      const uint8_t** blob = nullptr;   // group_route's arrays, device
@@ -8281,7 +8437,7 @@ index 3a4a9f0..756a089 100644
      int *n = nullptr, *tok = nullptr, *row = nullptr, *inv = nullptr;
      float *sg = nullptr, *su = nullptr, *wt = nullptr;
      float* lp_msg = nullptr;     // a pass's messages, [n_core][4][kBlockMax][C]
-@@ -2687,6 +2768,7 @@ void block_init(Model& M) {
+@@ -2687,6 +2821,7 @@ void block_init(Model& M) {
      CU(cudaHostAlloc(&g_blk.cand_h, (size_t) kBlockMax * (2 + 2 * kCandCap) * 4, cudaHostAllocPortable));
      g_blk.cand_d = dalloc<int>((size_t) kBlockMax * (2 + 2 * kCandCap));
      g_blk.blob = dalloc<const uint8_t*>(S);
@@ -8289,7 +8445,7 @@ index 3a4a9f0..756a089 100644
      g_blk.n = dalloc<int>(S), g_blk.inv = dalloc<int>(S);
      g_blk.tok = dalloc<int>((size_t) S * k::kGroupMax), g_blk.row = dalloc<int>((size_t) S * k::kGroupMax);
      g_blk.sg = dalloc<float>(S), g_blk.su = dalloc<float>(S), g_blk.wt = dalloc<float>(S);
-@@ -2869,9 +2951,29 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot =
+@@ -2869,9 +3004,29 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode, int slot =
          int* rtop = W.route_d;
          float* rw = (float*) (W.route_d + S);
          k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
@@ -8321,7 +8477,7 @@ index 3a4a9f0..756a089 100644
              uint16_t* limbs = (uint16_t*) W.gu32;
              k::f16_limbs_rows(W.xq, T, C, limbs, g_s);
              k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, T, Ly.eb[0], C, c.F, limbs, g_blk.sg,
-@@ -3040,7 +3142,9 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
+@@ -3040,7 +3195,9 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
                      gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * BC, msg + (size_t) j * BC, Ly.lp_down[j],
                               Ly.lp_forget[j], Ly.lp_gain[j], x3[j], {Ly.lp_bf[j][0], Ly.lp_bf[j][1], Ly.lp_bf[j][2]}};
                  k::loop_gates(gt, 3, B, C, c.rank, 1e-6f, W.lp_g, g_s);
@@ -8332,7 +8488,7 @@ index 3a4a9f0..756a089 100644
                  sep = true;
              } else if (l > 0) {
                  k::RmsOuts outs{};
-@@ -3065,10 +3169,14 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
+@@ -3065,10 +3222,14 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
              }
              q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
              q_ld = r_ld = gate_ld = N;
@@ -8347,7 +8503,7 @@ index 3a4a9f0..756a089 100644
          } else {
              const Mat& m = Ly.wqrg;
              const int N = m.N;
-@@ -3081,10 +3189,14 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
+@@ -3081,10 +3242,14 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
              k::mv_f16_rows(Ly.sc_v_dyn16, DL, C, W.xv, C, B, vd, DL, g_s);
              tile_rows(Ly.wk, 0, KD, W.xk16, B, W.kk, KD);
              tile_rows(Ly.wv, 0, KD, W.xv16, B, W.vv, KD);
@@ -8362,7 +8518,7 @@ index 3a4a9f0..756a089 100644
          }
          const int extent = Ly.sliding ? c.extent_swa : c.extent;
          const int window = Ly.sliding ? c.window : (1 << 30);
-@@ -3134,10 +3246,36 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
+@@ -3134,10 +3299,36 @@ void fast_slots_launches(Model& M, Work& W, int B, int tier, OutMode out_mode) {
          k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, B, W.rlog, c.E, g_s);
          int* rtop = W.route_d;
          float* rw = (float*) (W.route_d + S);
@@ -8401,7 +8557,7 @@ index 3a4a9f0..756a089 100644
              uint16_t* limbs = (uint16_t*) W.gu32;
              k::f16_limbs_rows(W.xq, B, C, limbs, g_s);
              k::experts_block_gu(g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, S, B, Ly.eb[0], C, c.F, limbs, g_blk.sg,
-@@ -4563,7 +4701,8 @@ int main(int argc, char** argv) {
+@@ -4563,7 +4754,8 @@ int main(int argc, char** argv) {
      Shards S(model);
      Model M;
      Config& c = M.c;
@@ -8411,7 +8567,7 @@ index 3a4a9f0..756a089 100644
      // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
      // values) read as one
      auto key = [&](const char* k1, const char* k2 = nullptr) -> double {
-@@ -4596,9 +4735,16 @@ int main(int argc, char** argv) {
+@@ -4596,9 +4788,16 @@ int main(int argc, char** argv) {
      c.up_cap = (float) key("mlp_up_softcap", "activation.situ_linear_beta");
      c.logit_cap = (float) key("final_logit_softcapping");
      // the loop (Inkling-2-Mini): block_count counts the layer visits, the core's layers once a pass
@@ -8429,7 +8585,7 @@ index 3a4a9f0..756a089 100644
          if (c.core0 <= 0 || c.core1 <= c.core0 || c.core0 % c.block || (c.core1 - c.core0) % c.block || c.rank <= 0)
              die("the looped core must start after the first block and span whole blocks");
      }
-@@ -4606,9 +4752,13 @@ int main(int argc, char** argv) {
+@@ -4606,9 +4805,13 @@ int main(int argc, char** argv) {
      c.n_layer = c.n_visit - (c.n_pass - 1) * n_core;
      {   // the pattern is a visit's; a layer's is its first visit's (the same in every pass)
          const auto* sp = S.get(a + "attention.sliding_window_pattern");
@@ -8443,7 +8599,7 @@ index 3a4a9f0..756a089 100644
      }
      // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
      if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
-@@ -4864,7 +5014,8 @@ int main(int argc, char** argv) {
+@@ -4864,7 +5067,8 @@ int main(int argc, char** argv) {
      M.embd_norm = load_f32(S, "token_embd_norm.weight", C);   // (on GPU 0, where the embedding rows go)
      std::vector<float> lp_q, lp_kv;   // a looped core's message queries, [2 n_core][C] each
      std::vector<float> lp_all;
@@ -8453,7 +8609,7 @@ index 3a4a9f0..756a089 100644
          lp_q = host_f32(S, "loop_res_query.weight", (size_t) 2 * n_core * C);
          lp_kv = host_f32(S, "loop_kv_res_query.weight", (size_t) 2 * n_core * C);
      }
-@@ -4972,7 +5123,7 @@ int main(int argc, char** argv) {
+@@ -4972,7 +5176,7 @@ int main(int argc, char** argv) {
              const int nr = (int) pr.second.size();
              if (ti->elements() != (uint64_t) c.E * c.F * C * nr) die(n + ": shape");
              if (!k::block_values((int) ti->type)) die(n + ": type " + ti->type_name() + " not decoded here");
@@ -8462,7 +8618,7 @@ index 3a4a9f0..756a089 100644
                  die(n + ": a row is not whole " + ti->type_name() + " blocks");
              const size_t per = tensor_bytes(*ti) / c.E;
              std::vector<float> sc;
-@@ -4992,7 +5143,8 @@ int main(int argc, char** argv) {
+@@ -4992,7 +5196,8 @@ int main(int argc, char** argv) {
          if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the core: its later passes' message gates and queries
              static const char* mod[4] = {"attn", "k", "v", "mlp"};
              for (int m = 0; m < 4; ++m) {
@@ -8472,7 +8628,7 @@ index 3a4a9f0..756a089 100644
                  const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
                  const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
                  Ly.lp_down[m] = dev_f32(down);
-@@ -5009,10 +5161,14 @@ int main(int argc, char** argv) {
+@@ -5009,10 +5214,14 @@ int main(int argc, char** argv) {
              // loop_res_query: rows 2 i (q's) and 2 i + 1 (the MoE's) of core layer i; loop_kv_res_query: k's and v's
              const size_t i = (size_t) (l - c.core0);
              std::vector<float> q(4 * C);
@@ -8487,7 +8643,39 @@ index 3a4a9f0..756a089 100644
              Ly.lp_query = dev_f32(q);
              lp_all.insert(lp_all.end(), q.begin(), q.end());
              if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
-@@ -5552,6 +5708,7 @@ int main(int argc, char** argv) {
+@@ -5094,7 +5303,22 @@ int main(int argc, char** argv) {
+     // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
+     //  files are mapped straight to their slots, and stay in the page cache for the next load - IK2_HOST=pinned: as
+     //  for the other models)
+-    const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want;
++    bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want;
++#ifndef _WIN32
++    if (!host_mmap && !getenv("IK2_HOST") && !g_pool) {
++        // (a pinned copy of every expert needs the RAM to hold it: on a smaller host the experts are read where the
++        //  files are mapped instead - slower copies into the VRAM cache, but it runs)
++        size_t exp_host = 0;
++        for (int l = 0; l < c.n_layer; ++l) exp_host += (size_t) c.E * (M.L[l].eb[0] + M.L[l].eb[1] + M.L[l].eb[2]);
++        const size_t ram = (size_t) sysconf(_SC_PHYS_PAGES) * (size_t) sysconf(_SC_PAGE_SIZE);
++        if (exp_host > ram / 4 * 3) {
++            host_mmap = true;
++            std::printf("experts: %.1f GiB, more than 3/4 of the host's %.1f GiB of RAM: read where the files are mapped "
++                        "instead of pinned (IK2_HOST=pinned: pinned anyway)\n", exp_host / 1073741824.0, ram / 1073741824.0);
++        }
++    }
++#endif
++    g_host_pageable = host_mmap;
+     if (host_mmap) {
+         if (g_pool) die("IK2_HOST=mmap with the CPU lane");
+         for (const auto& J : exp_jobs) {
+@@ -5252,6 +5476,7 @@ int main(int argc, char** argv) {
+             const double tp0 = now();
+             reg_th.join();   // (the layers read last are still registering)
+             t_pin = now() - tp0;
++            if (reg_fail > 0) g_host_pageable = true;
+             if (reg_fail > 0)
+                 std::fprintf(stderr, "maya-ik2: warning: cudaHostRegister failed on %d layers (running pageable)\n",
+                              reg_fail);
+@@ -5552,6 +5777,7 @@ int main(int argc, char** argv) {
                      if (!Ly.scale[r].empty()) Ly.tab_sc[r] = dev_f32(Ly.scale[r]);
              }
              EC.misses = m0, EC.bytes_up = b0;
@@ -8495,7 +8683,7 @@ index 3a4a9f0..756a089 100644
              g_fast = true;
              std::printf("resident: every expert in VRAM (%d copied in %.1f s); tokens take the resident path%s\n", n,
                          now() - tw, g_graph ? ", a CUDA graph each" : "");
-@@ -5769,6 +5926,33 @@ int main(int argc, char** argv) {
+@@ -5769,6 +5995,33 @@ int main(int argc, char** argv) {
          std::fflush(stdout);
          std::fprintf(stderr, "maya-ik2 serve_multi: parallel=%d, paged global KV=%d pages x %d tokens\n",
                       g_parallel, g_kv_total_pages, k::kKvPageSize);
@@ -8529,7 +8717,7 @@ index 3a4a9f0..756a089 100644
  
          static std::mutex m_in;
          static std::condition_variable cv_in;
-@@ -6381,7 +6565,21 @@ int main(int argc, char** argv) {
+@@ -6381,7 +6634,21 @@ int main(int argc, char** argv) {
                          const OutMode om = any_sample ? (use_cand ? OutMode::kCand : OutMode::kLogits) : OutMode::kArgmax;
                          std::vector<float> lo;
                          std::vector<int> ag;

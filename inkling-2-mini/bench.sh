@@ -15,7 +15,7 @@ IK2_G906_DES=0 IK2_G906_B=0 IK2_G906_HR=0 IK2_G906_GROUP=0 IK2_G906_BF=0 IK2_SLO
 IK2_G906Q=0 IK2_REQ8=0"
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPS=${REPS:-3}; GEN=${GEN:-256}; PROMPT=${PROMPT:-$HERE/prompt.ids}; COOL=${COOL:-60}
-export IK2_KV=fp8 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0 IK2_HOST=pinned IK2_ALLOC=hostalloc
+export IK2_KV=fp8 IK2_ATTN_MMA=0 IK2_EXPERT_MMA=0
 
 junction() { for f in /sys/class/drm/card*/device/hwmon/hwmon*/temp2_input; do [ -r "$f" ] && { echo $(( $(cat "$f") / 1000 )); return; }; done; echo 0; }
 cool() { [ "$COOL" = 0 ] && return; while [ "$(junction)" -gt "$COOL" ]; do sleep 5; done; }
