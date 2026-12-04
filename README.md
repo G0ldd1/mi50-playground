@@ -21,16 +21,16 @@
 </p>
 
 > [!NOTE]
-> **What's next: a dedicated gfx906 inference engine.**
-> The kernels here make existing engines (llama.cpp, maya) faster, but they're limited by those engines' weight
-> layouts and launch structure. I'm now building an engine written only for gfx906. It loads the same GGUF files
-> you already use (repacked losslessly at load, no special model files) and checks its output against llama.cpp
-> so the model behaves identically. Qwen comes first.
+> **Ruby v1.0 is out: [G0ldd1/ruby-gfx906](https://github.com/G0ldd1/ruby-gfx906), an inference engine written only for gfx906.**
+> It loads the same GGUF files (repacked losslessly at load) and checks every kernel against llama.cpp with a KLD gate.
+> On one MI50 32 GB, in the same session as llama.cpp on the same file: **Qwen3.8-27B** 38.9 tok/s decode (1.28x),
+> 57.6 tok/s with MTP (1.90x); **Inkling 2 Mini** 84.1 tok/s decode (2.99x). Qwen4-35B-A3B already runs on it and
+> is next ([progress](https://github.com/G0ldd1/ruby-gfx906/discussions/4)).
 >
-> This repo is frozen in the meantime: the patches and numbers below stay valid and I'll fix anything that breaks,
-> but new kernel work goes into the engine. When the engine runs its first model, it'll be linked here.
->
-> **Follow progress:** the [Ruby progress thread](https://github.com/G0ldd1/mi50-playground/discussions/3). Hit **Subscribe** there to get updates.
+> This repo stays frozen: the patches and numbers below stay valid and I'll fix anything that breaks, but new kernel
+> work goes into Ruby. [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v1.0.0) ·
+> [Quickstart](https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/quickstart.md) ·
+> [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions)
 
 <p align="center">
   <picture>
