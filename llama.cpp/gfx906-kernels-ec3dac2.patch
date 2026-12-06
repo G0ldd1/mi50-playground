@@ -1,6 +1,6 @@
 diff --git a/build-gfx906.sh b/build-gfx906.sh
 new file mode 100644
-index 0000000..b588068
+index 000000000..b58806892
 --- /dev/null
 +++ b/build-gfx906.sh
 @@ -0,0 +1,13 @@
@@ -19,10 +19,10 @@ index 0000000..b588068
 +"
 diff --git a/ggml/src/ggml-cuda/g906-mmvq.cuh b/ggml/src/ggml-cuda/g906-mmvq.cuh
 new file mode 100644
-index 0000000..321b22b
+index 000000000..3dc1e697d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g906-mmvq.cuh
-@@ -0,0 +1,1224 @@
+@@ -0,0 +1,1235 @@
 +// g906-mmvq.cuh - gfx906 (MI50 / MI60 / Radeon VII) matrix-vector kernels for decode and short verify batches.
 +//
 +// llama.cpp's generic MMVQ reads the weights in 4-byte pieces spread over a block, which on gfx906 reaches ~470-540
@@ -35,6 +35,7 @@ index 0000000..321b22b
 +
 +#include "common.cuh"
 +
++#include <atomic>
 +#include <vector>
 +
 +#if defined(GGML_USE_HIP)
@@ -1211,15 +1212,17 @@ index 0000000..321b22b
 +    }
 +}
 +
++// check scratch: one buffer a device and a thread (several GPUs, or a thread a GPU, each keep their own)
 +static float * check_buf(int n) {
-+    static float * b = nullptr;
-+    static int cap = 0;
-+    if (n > cap) { if (b) CUDA_CHECK(cudaFree(b)); CUDA_CHECK(cudaMalloc((void **) &b, (size_t) n * 4)); cap = n; }
-+    return b;
++    static thread_local float * b[GGML_CUDA_MAX_DEVICES] = {};
++    static thread_local int cap[GGML_CUDA_MAX_DEVICES] = {};
++    const int d = ggml_cuda_get_device();
++    if (n > cap[d]) { if (b[d]) CUDA_CHECK(cudaFree(b[d])); CUDA_CHECK(cudaMalloc((void **) &b[d], (size_t) n * 4)); cap[d] = n; }
++    return b[d];
 +}
 +static void check_cmp(const float * ref, const float * got, int nrows, int ncols_dst, int stride_col_dst, int type,
 +                      int ncols_x, cudaStream_t s) {
-+    static int printed = 0;
++    static std::atomic<int> printed{0};
 +    const int n = (ncols_dst - 1) * stride_col_dst + nrows;
 +    std::vector<float> a(n), b(n);
 +    CUDA_CHECK(cudaStreamSynchronize(s));
@@ -1243,13 +1246,21 @@ index 0000000..321b22b
 +    static const bool on = [] { const char * e = getenv("GGML_G906_MMVQ_CHECK"); return e != nullptr && atoi(e) != 0; }();
 +    return on;
 +}
++// the check reads results back (a stream sync), which can't happen while a CUDA / HIP graph is being captured:
++// calls inside a capture run the gfx906 kernels unchecked (GGML_CUDA_DISABLE_GRAPHS=1 checks every call)
++static bool check_now(cudaStream_t s) {
++    if (!check_on()) return false;
++    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
++    CUDA_CHECK(hipStreamIsCapturing(s, &st));
++    return st == hipStreamCaptureStatusNone;
++}
 +
 +} // namespace g906
 +
 +#endif // GGML_USE_HIP
 diff --git a/ggml/src/ggml-cuda/g906-moe.cuh b/ggml/src/ggml-cuda/g906-moe.cuh
 new file mode 100644
-index 0000000..0fe1f83
+index 000000000..0fe1f8337
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g906-moe.cuh
 @@ -0,0 +1,128 @@
@@ -1383,7 +1394,7 @@ index 0000000..0fe1f83
 +#endif // GGML_USE_HIP
 diff --git a/ggml/src/ggml-cuda/g906-mx32.cuh b/ggml/src/ggml-cuda/g906-mx32.cuh
 new file mode 100644
-index 0000000..62ab67b
+index 000000000..62ab67b52
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/g906-mx32.cuh
 @@ -0,0 +1,396 @@
@@ -1784,7 +1795,7 @@ index 0000000..62ab67b
 +} // namespace g906mx
 +#endif
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8bae601..3b3cf19 100644
+index 8bae60133..3b3cf19ea 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -3524,6 +3524,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
@@ -1796,7 +1807,7 @@ index 8bae601..3b3cf19 100644
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
 diff --git a/ggml/src/ggml-cuda/inkling2.cu b/ggml/src/ggml-cuda/inkling2.cu
-index b962703..9f8cae1 100644
+index b96270396..9f8cae1af 100644
 --- a/ggml/src/ggml-cuda/inkling2.cu
 +++ b/ggml/src/ggml-cuda/inkling2.cu
 @@ -280,8 +280,22 @@ void ggml_cuda_op_depth_mix(ggml_backend_cuda_context & ctx, const ggml_tensor *
@@ -1824,7 +1835,7 @@ index b962703..9f8cae1 100644
      const ggml_cuda_kernel_launch_params params(grid, dim3(block_size, 1, 1), 0, ctx.stream());
      ggml_cuda_kernel_launch(depth_mix_f32<block_size>, params,
 diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
-index ecdeb34..18e1c62 100644
+index ecdeb3466..18e1c62d7 100644
 --- a/ggml/src/ggml-cuda/mmq.cu
 +++ b/ggml/src/ggml-cuda/mmq.cu
 @@ -510,6 +510,17 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
@@ -1846,7 +1857,7 @@ index ecdeb34..18e1c62 100644
      // for dense matrices; keep MMQ only for MoE, where the
      // hipBLAS path is much slower.
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index fad806d..fa61f4f 100644
+index fad806d76..b4692080b 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -1,7 +1,10 @@
@@ -1860,7 +1871,7 @@ index fad806d..fa61f4f 100644
  
  #include <cstdint>
  #include <type_traits>
-@@ -1205,6 +1208,63 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1205,6 +1208,64 @@ static void mul_mat_vec_q_switch_ncols_dst(
      GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
      GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
  
@@ -1868,7 +1879,8 @@ index fad806d..fa61f4f 100644
 +    {   // gfx906 decode kernels (g906-mmvq.cuh); GGML_G906_MMVQ_CHECK=1 compares them with the stock kernel
 +        static thread_local bool g906_inner = false;
 +        if (!g906_inner) {
-+            if (g906::check_on() && ncols_dst == 1 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q8_0)) {
++            const bool g906_chk = g906::check_now(stream);
++            if (g906_chk && ncols_dst == 1 && (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q8_0)) {
 +                const int n = (nchannels_dst - 1) * stride_channel_dst + nrows_x;
 +                float * tmp = g906::check_buf(n);
 +                if (g906mx::try_mx<type>(vx, vy, ids, fusion, tmp, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_dst,
@@ -1881,17 +1893,17 @@ index fad806d..fa61f4f 100644
 +                    g906::check_cmp(dst, tmp, n, 1, n, (int) type, ncols_x, stream);
 +                    return;
 +                }
-+            } else if (!g906::check_on() && g906mx::try_mx<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x,
++            } else if (!g906_chk && g906mx::try_mx<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x,
 +                        stride_col_dst, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
 +                        nsamples_dst, stream)) {
 +                return;
 +            }
 +            if (ids != nullptr && ncols_dst == 1) {   // the routed experts of one token (g906-moe.cuh)
 +                const int n = (nchannels_dst - 1) * stride_channel_dst + nrows_x;
-+                float * out = g906::check_on() ? g906::check_buf(n) : dst;
++                float * out = g906_chk ? g906::check_buf(n) : dst;
 +                if (g906::try_moe<type>(vx, vy, ids, fusion, out, ncols_x, nrows_x, ncols_dst, stride_row_x, nchannels_y,
 +                                        nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst, nsamples_dst, stream)) {
-+                    if (g906::check_on()) {
++                    if (g906_chk) {
 +                        g906_inner = true;
 +                        mul_mat_vec_q_switch_ncols_dst<type>(vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
 +                            stride_col_dst, nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1902,7 +1914,7 @@ index fad806d..fa61f4f 100644
 +                    return;
 +                }
 +            }
-+            if (g906::check_on()) {
++            if (g906_chk) {
 +                float * tmp = g906::check_buf((ncols_dst - 1) * stride_col_dst + nrows_x);
 +                if (g906::try_mmvq<type>(vx, vy, ids, fusion, tmp, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y,
 +                                         stride_col_dst, nchannels_dst, nsamples_dst, stream)) {
@@ -1924,7 +1936,7 @@ index fad806d..fa61f4f 100644
      const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
      const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
      const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
-@@ -1536,6 +1596,53 @@ static void mul_mat_vec_q_switch_type(
+@@ -1536,6 +1597,53 @@ static void mul_mat_vec_q_switch_type(
      }
  }
  
@@ -1978,7 +1990,7 @@ index fad806d..fa61f4f 100644
  void ggml_cuda_mul_mat_vec_q(
          ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
          const ggml_cuda_mm_fusion_args_host * fusion) {
-@@ -1632,12 +1739,35 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1632,12 +1740,35 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -2016,7 +2028,7 @@ index fad806d..fa61f4f 100644
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1663,7 +1793,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1663,7 +1794,7 @@ void ggml_cuda_mul_mat_vec_q(
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
      mul_mat_vec_q_switch_type(
@@ -2026,7 +2038,7 @@ index fad806d..fa61f4f 100644
          ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
          ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
 diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
-index 5605bf7..a95be99 100644
+index 5605bf7a4..a95be993d 100644
 --- a/ggml/src/ggml-cuda/mmvq.cuh
 +++ b/ggml/src/ggml-cuda/mmvq.cuh
 @@ -16,3 +16,9 @@ void ggml_cuda_op_mul_mat_vec_q(
@@ -2040,7 +2052,7 @@ index 5605bf7..a95be99 100644
 +// gfx906: a cache slot for t's q8_1 copy, for a kernel that writes it while producing t (nullptr: not cached)
 +char * ggml_cuda_g906_qcache_claim(ggml_backend_cuda_context & ctx, const ggml_tensor * t);
 diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
-index f646271..d694e66 100644
+index f6462713c..d694e6662 100644
 --- a/ggml/src/ggml-cuda/norm.cu
 +++ b/ggml/src/ggml-cuda/norm.cu
 @@ -1,4 +1,5 @@

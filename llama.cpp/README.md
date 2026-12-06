@@ -82,7 +82,7 @@ prints the worst difference per shape.
 | `GGML_G906_MMVQ_IQX=0` | only IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / Q2_K back on the stock kernel |
 | `GGML_G906_Q2K_MMQ=1` | dense Q2_K prefill back on llama.cpp's MMQ kernel instead of hipBLAS |
 | `GGML_G906_MX=0` | the MXFP4 / Q8_0 kernel off |
-| `GGML_G906_MMVQ_CHECK=1` | run the stock kernel too and print the difference |
+| `GGML_G906_MMVQ_CHECK=1` | run the stock kernel too and print the difference; works with several GPUs. Calls made while a HIP graph is being captured run unchecked: `GGML_CUDA_DISABLE_GRAPHS=1` checks every call |
 | `GGML_G906_MOE=0` | (`ec3dac2` patch) the one-token MoE expert kernel off |
 | `GGML_G906_DMIX=0` | (`ec3dac2` patch) the wide `depth_mix` off |
 | `GGML_G906_QCACHE=0` | (`ec3dac2` patch) no reuse of the q8_1 activation copy |
